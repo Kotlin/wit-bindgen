@@ -19,6 +19,7 @@ mod csharp;
 mod custom;
 mod d;
 mod go;
+mod kotlin;
 mod moonbit;
 mod runner;
 mod rust;
@@ -231,6 +232,7 @@ enum Language {
     MoonBit,
     Go,
     D,
+    Kotlin,
     Custom(custom::Language),
 }
 
@@ -454,6 +456,7 @@ impl Runner {
             "mbt" => Language::MoonBit,
             "go" => Language::Go,
             "d" => Language::D,
+            "kt" => Language::Kotlin,
             other => Language::Custom(custom::Language::lookup(self, other)?),
         };
 
@@ -1357,6 +1360,7 @@ impl Language {
         Language::MoonBit,
         Language::Go,
         Language::D,
+        Language::Kotlin,
     ];
 
     fn obj(&self) -> &dyn LanguageMethods {
@@ -1369,6 +1373,7 @@ impl Language {
             Language::MoonBit => &moonbit::MoonBit,
             Language::Go => &go::Go,
             Language::D => &d::D,
+            Language::Kotlin => &kotlin::Kotlin,
             Language::Custom(custom) => custom,
         }
     }
