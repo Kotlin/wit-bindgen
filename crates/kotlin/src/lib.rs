@@ -186,19 +186,18 @@ pub enum KotlinVisibility {
 
 #[derive(clap::ValueEnum, Debug, Clone, PartialEq)]
 pub enum CabiReallocFreeingStrategy {
-    /// Default: Always free all cabi_realloc memory whenever possible. This is the legacy style of
+    /// Always free all cabi_realloc memory whenever possible. This is the legacy style of
     /// bindings-generation, which is incompatible with the WASI preview 1 adapter (see https://youtrack.jetbrains.com/issue/KT-86415).
     FreeAll,
-    /// Only free cabi_realloc memory as allocated by the canonical ABI, instead of freeing
+    /// Default: Only free cabi_realloc memory as allocated by the canonical ABI, instead of freeing
     /// everything periodically. This is not supported by older Kotlin compiler versions (only
     /// versions that https://youtrack.jetbrains.com/issue/KT-88998 lists as "Available in").
-    /// NOTE: this option is experimental!
     FreeIndividually,
 }
 
 impl Default for CabiReallocFreeingStrategy {
     fn default() -> Self {
-        CabiReallocFreeingStrategy::FreeAll
+        CabiReallocFreeingStrategy::FreeIndividually
     }
 }
 
@@ -229,13 +228,11 @@ pub struct Opts {
     #[cfg_attr(feature = "clap", arg(long, verbatim_doc_comment))]
     pub declaration_visibility: Option<KotlinVisibility>,
 
-    // TODO #21: flip defaults here
-
     /// Generate cabi_realloc as a @WasmExport'ed function in ComponentSupport.kt
-    #[cfg_attr(feature = "clap", arg(long, default_value = "true", action = clap::ArgAction::Set))]
+    #[cfg_attr(feature = "clap", arg(long, default_value = "false", action = clap::ArgAction::Set))]
     pub generate_cabi_realloc_export: bool,
 
-    #[cfg_attr(feature = "clap", arg(long, default_value = "free-all"))]
+    #[cfg_attr(feature = "clap", arg(long, default_value = "free-individually"))]
     pub cabi_realloc_freeing_strategy: CabiReallocFreeingStrategy,
 }
 
