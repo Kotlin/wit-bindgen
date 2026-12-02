@@ -77,7 +77,6 @@ impl KotlincWasm {
             -Xwasm-target=wasm-wasi \
             -Xrender-internal-diagnostic-names \
             {flags_for_disabled_warnings} \
-            -Xir-produce-klib-file \
             -ir-output-dir {path_to_outdir} \
             -ir-output-name {module_name} \
             -libraries {path_to_stdlib} \
