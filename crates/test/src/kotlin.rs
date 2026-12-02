@@ -7,7 +7,7 @@ use std::{env, fs};
 
 // auto pull kotlin compiler binary to test compilation
 
-pub const KOTLIN_VERSION: &str = "2.4.20-Beta1";
+pub const KOTLIN_VERSION: &str = "2.5.0";
 // pub const KOTLIN_ZIP_SHA: &str = "5c3699980e09a65328d56a16aa8896ba0a421ce97865ca287c623897bf20a98e";
 
 fn simple_cmd_wrapper(dir: &PathBuf, full_cmd: &str) -> ExitStatus {
