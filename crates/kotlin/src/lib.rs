@@ -2626,7 +2626,8 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
                     results.push(format!(
                         // also free the memory allocated by the host for the string
-                        "{}({ptr}, {len}).also{{\ncomponentModelRealloc({ptr}, {len}, 0)\n}}",
+                        // `val _ =` discards the result, because Kotlin 2.5 reports an unused return value
+                        "{}({ptr}, {len}).also{{\nval _ = componentModelRealloc({ptr}, {len}, 0)\n}}",
                         self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")
                     ));
                 }else{
@@ -2690,7 +2691,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
                 // also free the memory allocated by the host for the list
                 if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
-                    results.push(format!("{list}.also{{\ncomponentModelRealloc({address}, {length} * {size_wasm32}, 0)\n}}"));
+                    results.push(format!("{list}.also{{\nval _ = componentModelRealloc({address}, {length} * {size_wasm32}, 0)\n}}"));
                 }else{
                     results.push(list);
                 }
