@@ -287,10 +287,6 @@ impl WorldGenerator for Kotlin {
         self.sizes.fill(resolve)?;
         self.world_id = Some(world);
 
-        if self.opts.async_.any_enabled() {
-            self.needs_async_runtime = true;
-        }
-
         let check_ty = |ty: &Type, needs_err_ctx: &mut bool| {
             if matches!(ty, Type::ErrorContext) {
                 *needs_err_ctx = true;

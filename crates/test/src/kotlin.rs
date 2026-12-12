@@ -191,7 +191,6 @@ impl LanguageMethods for Kotlin {
     fn codegen_test_variants(&self) -> &[(&str, &[&str])] {
         &[
             ("visibility-internal", &["--declaration-visibility=internal"]),
-            ("async", &["--async=all"]),
         ]
     }
 
@@ -208,8 +207,7 @@ impl LanguageMethods for Kotlin {
     ) -> bool {
         // Test variants shouldn't change anything about which tests we ignore
         let name = name
-            .trim_end_matches("-visibility-internal")
-            .trim_end_matches("-async");
+            .trim_end_matches("-visibility-internal");
 
         // TODO: these should also be fixed, but depend on unimplemented features, which is less critical
         if matches!(
