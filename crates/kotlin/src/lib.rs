@@ -889,6 +889,23 @@ impl WorldGenerator for Kotlin {
             {user_vis_or_empty}class ComponentStreamDroppedException : Throwable(\"Component stream or future peer dropped\")
             {user_vis_or_empty}class ComponentOperationCancelledException : Throwable(\"Component async operation cancelled\")
 
+            /** Result of a concurrently running operation started with [AsyncSupport.async]. */
+            {user_vis_or_empty}class Deferred<T> internal constructor() {{
+                internal var result: Result<T>? = null
+                internal var waiters: MutableList<Continuation<Unit>>? = null
+
+                val isDone: Boolean get() = result != null
+
+                suspend fun await(): T {{
+                    if (result == null) {{
+                        suspendCoroutine<Unit> {{ cont ->
+                            (waiters ?: mutableListOf<Continuation<Unit>>().also {{ waiters = it }}).add(cont)
+                        }}
+                    }}
+                    return result!!.getOrThrow()
+                }}
+            }}
+
             {user_vis_or_empty}sealed interface Option<out T> {{
                 class Some<T2>(val value: T2) : Option<T2>
                 object None : Option<Nothing>
@@ -1220,6 +1237,26 @@ impl WorldGenerator for Kotlin {
                             }}
                         }})
                     }}
+                }}
+
+                /** Runs [block] concurrently with the caller; its result is available via [Deferred.await]. */
+                fun <T> async(block: suspend () -> T): Deferred<T> {{
+                    val deferred = Deferred<T>()
+                    val state = currentTaskState()
+                    state.backgroundTasks += 1
+                    state.readyQueue.addLast {{
+                        block.startCoroutine(object : Continuation<T> {{
+                            override val context: CoroutineContext = EmptyCoroutineContext
+                            override fun resumeWith(result: Result<T>) {{
+                                state.backgroundTasks -= 1
+                                deferred.result = result
+                                val toResume = deferred.waiters
+                                deferred.waiters = null
+                                toResume?.forEach {{ it.resume(Unit) }}
+                            }}
+                        }})
+                    }}
+                    return deferred
                 }}
 
                 fun <T> blockOn(block: suspend () -> T): T {{

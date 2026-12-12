@@ -1,5 +1,5 @@
-use crate::{LanguageMethods, Runner, Verify};
-use anyhow::{bail, Result};
+use crate::{Compile, LanguageMethods, Runner, Verify};
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
@@ -37,6 +37,11 @@ impl KotlincWasm {
     ];
 
     fn compile(&self, unique_test_str: &str, files: &[PathBuf]) -> Result<()> {
+        self.compile_to_wasm(unique_test_str, files).map(|_| ())
+    }
+
+    /// Compiles `files` and returns the path of the resulting core module.
+    fn compile_to_wasm(&self, unique_test_str: &str, files: &[PathBuf]) -> Result<PathBuf> {
         let module_name = format!("{}-{}", Self::MODULE_BASE_NAME, unique_test_str);
         let path_to_kotlinc = self
             .path_to_dist
@@ -115,7 +120,7 @@ impl KotlincWasm {
             bail!("Stage 2 of compilation failed");
         }
 
-        Ok(())
+        Ok(PathBuf::from(path_to_outdir).join(format!("{module_name}.wasm")))
     }
 }
 // intentionally not dropped right now, because we want to reuse it anyway
@@ -194,9 +199,6 @@ impl LanguageMethods for Kotlin {
         ]
     }
 
-    fn compile(&self, _runner: &Runner, _compile: &crate::Compile) -> Result<()> {
-        bail!("compiling Kotlin to a wasm component is not yet supported")
-    }
 
     fn should_fail_verify(
         &self,
@@ -293,5 +295,34 @@ impl LanguageMethods for Kotlin {
             &*unique_test_str,
             &*files,
         )
+    }
+
+    fn compile(&self, runner: &Runner, compile: &Compile<'_>) -> Result<()> {
+        let kotlinc_wasm = KOTLINC_DOWNLOAD.get().unwrap();
+
+        // The user's `runner.kt` / `test.kt` implements the generated interfaces
+        // and lives in the same `bindings` package as the generated code.
+        let user_src = compile.bindings_dir.join("UserImpl.kt");
+        fs::write(&user_src, &compile.component.contents)?;
+
+        let mut files = compile
+            .bindings_dir
+            .read_dir()?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "kt"))
+            .collect::<Vec<_>>();
+        files.push(compile.bindings_dir.join("runtime").join("ComponentSupport.kt"));
+
+        let unique = compile
+            .artifacts_dir
+            .to_str()
+            .context("non-utf8 artifacts path")?
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let core_wasm = kotlinc_wasm.compile_to_wasm(&unique, &files)?;
+
+        runner
+            .convert_core_module_to_component(&core_wasm, compile)
+            .with_context(|| format!("failed to convert {core_wasm:?}"))
     }
 }
