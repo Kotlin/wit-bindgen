@@ -8,8 +8,8 @@ use std::hash::{Hash, Hasher};
 use std::mem;
 use wit_bindgen_core::abi::{self, AbiVariant, Bindgen, Bitcast, Instruction, LiftLower, WasmType};
 use wit_bindgen_core::{
-    Direction, Files, InterfaceGenerator as _, Ns, Source, WorldGenerator, dealias, uwrite,
-    uwriteln, wit_parser::*,
+    AsyncFilterSet, Direction, Files, InterfaceGenerator as _, Ns, Source, WorldGenerator, dealias,
+    uwrite, uwriteln, wit_parser::*,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +67,7 @@ struct InterfaceNameInfo {
 struct ReferencedInterface<IdType> {
     id: IdType,
     name_info: InterfaceNameInfo,
+    world_key: Option<WorldKey>,
 }
 
 type ReferencedNonAnonymousInterface = ReferencedInterface<InterfaceId>;
@@ -120,6 +121,7 @@ impl ReferencedNonAnonymousInterface {
                 fq_wit_name,
             },
             id,
+            world_key: Some(world_key.clone()),
         }
     }
 }
@@ -132,6 +134,7 @@ impl From<ReferencedNonAnonymousInterface> for ReferencedMaybeAnonymousInterface
         ReferencedInterface {
             id: Some(non_anon.id),
             name_info: non_anon.name_info,
+            world_key: non_anon.world_key,
         }
     }
 }
@@ -141,6 +144,7 @@ impl From<InterfaceNameInfo> for ReferencedMaybeAnonymousInterface {
         ReferencedMaybeAnonymousInterface {
             id: None,
             name_info,
+            world_key: None,
         }
     }
 }
@@ -157,8 +161,10 @@ struct Kotlin {
     src: Source,
     private_src: Source,
     export_stubs_src: Source,
+    future_stream_factories_src: Source,
     opts: Opts,
     names: Ns,
+    factory_names: Ns,
     world: String,
     sizes: SizeAlign,
 
@@ -169,6 +175,11 @@ struct Kotlin {
     tuple_counts: HashSet<usize>,
     interface_kotlin_names: HashMap<InterfaceId, String>,
     exported_resources: HashSet<TypeId>,
+    future_stream_vtables: HashMap<TypeId, String>,
+    generated_factory_keys: HashSet<(bool, String)>,
+    needs_async_runtime: bool,
+    has_async_export: bool,
+    needs_error_context: bool,
 }
 
 #[derive(Default)]
@@ -234,6 +245,9 @@ pub struct Opts {
 
     #[cfg_attr(feature = "clap", arg(long, default_value = "free-individually"))]
     pub cabi_realloc_freeing_strategy: CabiReallocFreeingStrategy,
+
+    #[cfg_attr(feature = "clap", clap(flatten))]
+    pub async_: AsyncFilterSet,
 }
 
 impl Opts {
@@ -272,6 +286,97 @@ impl WorldGenerator for Kotlin {
         self.world = name.to_string();
         self.sizes.fill(resolve)?;
         self.world_id = Some(world);
+
+        let check_ty = |ty: &Type, needs_err_ctx: &mut bool| {
+            if matches!(ty, Type::ErrorContext) {
+                *needs_err_ctx = true;
+            }
+        };
+
+        for (_, ty_def) in resolve.types.iter() {
+            match &ty_def.kind {
+                TypeDefKind::Tuple(t) => {
+                    if t.types.len() > 3 {
+                        self.tuple_counts.insert(t.types.len());
+                    }
+                    for ty in &t.types {
+                        check_ty(ty, &mut self.needs_error_context);
+                    }
+                }
+                TypeDefKind::Future(payload) | TypeDefKind::Stream(payload) => {
+                    self.needs_async_runtime = true;
+                    if let Some(ty) = payload {
+                        check_ty(ty, &mut self.needs_error_context);
+                    }
+                }
+                TypeDefKind::Type(ty)
+                | TypeDefKind::Option(ty)
+                | TypeDefKind::List(ty)
+                | TypeDefKind::FixedLengthList(ty, _) => {
+                    check_ty(ty, &mut self.needs_error_context);
+                }
+                TypeDefKind::Record(r) => {
+                    for f in &r.fields {
+                        check_ty(&f.ty, &mut self.needs_error_context);
+                    }
+                }
+                TypeDefKind::Variant(v) => {
+                    for c in &v.cases {
+                        if let Some(ty) = &c.ty {
+                            check_ty(ty, &mut self.needs_error_context);
+                        }
+                    }
+                }
+                TypeDefKind::Result(r) => {
+                    if let Some(ty) = &r.ok {
+                        check_ty(ty, &mut self.needs_error_context);
+                    }
+                    if let Some(ty) = &r.err {
+                        check_ty(ty, &mut self.needs_error_context);
+                    }
+                }
+                TypeDefKind::Map(k, v) => {
+                    check_ty(k, &mut self.needs_error_context);
+                    check_ty(v, &mut self.needs_error_context);
+                }
+                _ => {}
+            }
+        }
+
+        let scan_func = |f: &Function, needs_async: &mut bool, needs_err_ctx: &mut bool| {
+            if f.kind.is_async() {
+                *needs_async = true;
+            }
+            for p in &f.params {
+                check_ty(&p.ty, needs_err_ctx);
+            }
+            if let Some(res) = &f.result {
+                check_ty(res, needs_err_ctx);
+            }
+        };
+
+        let w = &resolve.worlds[world];
+        for (_, item) in w.imports.iter().chain(w.exports.iter()) {
+            match item {
+                WorldItem::Function(f) => {
+                    scan_func(
+                        f,
+                        &mut self.needs_async_runtime,
+                        &mut self.needs_error_context,
+                    );
+                }
+                WorldItem::Interface { id, .. } => {
+                    for (_, f) in &resolve.interfaces[*id].functions {
+                        scan_func(
+                            f,
+                            &mut self.needs_async_runtime,
+                            &mut self.needs_error_context,
+                        );
+                    }
+                }
+                WorldItem::Type { .. } => {}
+            }
+        }
         Ok(())
     }
 
@@ -326,19 +431,20 @@ impl WorldGenerator for Kotlin {
 
     fn import_funcs(
         &mut self,
-        resolve: &Resolve,
-        world: WorldId,
+        _resolve: &Resolve,
+        _world: WorldId,
         funcs: &[(&str, &Function)],
         _files: &mut Files,
     ) -> Result<()> {
         for (name, func) in funcs {
-            if func.kind == FunctionKind::AsyncFreestanding {
-                unimplemented!("async unimplemented");
-            }
-
             // only add in place funcs if they're freestanding, otherwise they are part of a resource
-
-            if func.kind == FunctionKind::Freestanding {
+            if matches!(
+                func.kind,
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
+            ) {
                 self.generation_plan.in_place_funcs.push((
                     name.to_string(),
                     (*func).clone(),
@@ -351,19 +457,20 @@ impl WorldGenerator for Kotlin {
 
     fn export_funcs(
         &mut self,
-        resolve: &Resolve,
-        world: WorldId,
+        _resolve: &Resolve,
+        _world: WorldId,
         funcs: &[(&str, &Function)],
         _files: &mut Files,
     ) -> Result<()> {
         for (name, func) in funcs {
-            if func.kind == FunctionKind::AsyncFreestanding {
-                unimplemented!("async unimplemented");
-            }
-
             // see import_funcs for explanation
-
-            if func.kind == FunctionKind::Freestanding {
+            if matches!(
+                func.kind,
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
+            ) {
                 self.generation_plan.in_place_funcs.push((
                     name.to_string(),
                     (*func).clone(),
@@ -371,18 +478,6 @@ impl WorldGenerator for Kotlin {
                 ));
             }
         }
-        // if generate_stubs {
-        //     uwriteln!(self.src, "object {interface_name}Impl {{");
-        //
-        //     let mut r#gen = self.interface(resolve, false, Some(interface_name.clone()));
-        //     for (_name, func) in funcs.iter() {
-        //         let sig = r#gen.kotlin_signature(func);
-        //         uwriteln!(r#gen.r#gen.export_stubs_src, "{sig} = TODO()\n");
-        //     }
-        //
-        //     // TODO: Generate in a separate file
-        //     let object_body =  &r#gen.export_stubs_src.as_mut_string();
-        // }
 
         Ok(())
     }
@@ -397,6 +492,7 @@ impl WorldGenerator for Kotlin {
         let referenced_interface = ReferencedMaybeAnonymousInterface {
             id: None,
             name_info: interface_name_from_world_name(resolve, world),
+            world_key: None,
         };
         let mut r#gen = self.interface(resolve, OutsideKind::Imported, referenced_interface);
         for (name, ty) in types {
@@ -452,19 +548,25 @@ impl WorldGenerator for Kotlin {
         };
 
         let file_prelude = |package: &str| {
-            format!("
+            format!(
+                "
                 {file_opt_ins}
                 package {package}
                 {custom_kotlin_imports_declaration}
                 import {support_kt_package}.*
                 import kotlin.wasm.unsafe.componentModelRealloc
-            ")
+            "
+            )
         };
 
         let mut kt_str = Source::default();
         wit_bindgen_core::generated_preamble(&mut kt_str, version);
 
-        uwriteln!(kt_str, "{}", file_prelude(self.opts.kotlin_package_name.as_str()));
+        uwriteln!(
+            kt_str,
+            "{}",
+            file_prelude(self.opts.kotlin_package_name.as_str())
+        );
 
         // move generation plan out, so that we don't borrow from self twice
         let mut generation_plan = mem::take(&mut self.generation_plan);
@@ -546,16 +648,21 @@ impl WorldGenerator for Kotlin {
                     // only peek, so that the following loop can consume the same function again, if it's an export
                     iterator.next();
 
+                    let is_async = r#gen_imports.is_func_async(function, true);
+                    r#gen_imports.ensure_future_and_stream_vtables("", function);
+
                     let private_src_imported_fn_name =
-                        r#gen_imports.push_import_private_src_impl(function);
+                        r#gen_imports.push_import_private_src_impl(function, is_async);
 
                     r#gen_imports.push_import_adapter_impl(
                         &function,
                         true,
                         &private_src_imported_fn_name,
+                        is_async,
                     );
                     // at the same time, collect the signatures to append them to the interface definition later
-                    let kotlin_sig = r#gen_imports.kotlin_signature(function, false, false);
+                    let kotlin_sig =
+                        r#gen_imports.kotlin_signature(function, false, false, is_async);
 
                     declarations_buf.push_str(&kotlin_sig);
                     declarations_buf.push_str("\n");
@@ -593,9 +700,12 @@ impl WorldGenerator for Kotlin {
                 while let Some((_, function, kind)) = iterator.next()
                     && kind.is_exported()
                 {
-                    r#gen_exports.push_export_stubs_and_private_src_impl(function);
+                    let is_async = r#gen_exports.is_func_async(function, false);
+                    r#gen_exports.ensure_future_and_stream_vtables("[export]", function);
+                    r#gen_exports.push_export_stubs_and_private_src_impl(function, is_async);
                     // at the same time, collect the signatures to append them to the interface definition later
-                    let kotlin_sig = r#gen_exports.kotlin_signature(function, false, false);
+                    let kotlin_sig =
+                        r#gen_exports.kotlin_signature(function, false, false, is_async);
 
                     declarations_buf.push_str(&kotlin_sig);
                     declarations_buf.push_str("\n");
@@ -642,6 +752,15 @@ impl WorldGenerator for Kotlin {
             }
         }
 
+        self.opts.async_.ensure_all_used()?;
+
+        if !self.future_stream_factories_src.is_empty() {
+            self.src.as_mut_string().push('\n');
+            self.src
+                .as_mut_string()
+                .push_str(&self.future_stream_factories_src);
+        }
+
         // just push to the string itself, because we don't want re-indenting of what's in src
         kt_str.as_mut_string().push_str(&self.src);
 
@@ -654,7 +773,11 @@ impl WorldGenerator for Kotlin {
         let mut private_kt_str = Source::default();
         wit_bindgen_core::generated_preamble(&mut private_kt_str, version);
 
-        uwriteln!(private_kt_str, "{}", file_prelude(self.opts.kotlin_package_name.as_str()));
+        uwriteln!(
+            private_kt_str,
+            "{}",
+            file_prelude(self.opts.kotlin_package_name.as_str())
+        );
         private_kt_str.push_str(&self.private_src);
         files.push(
             &format!("Internal{}.kt", world.name.to_upper_camel_case()),
@@ -706,13 +829,110 @@ impl WorldGenerator for Kotlin {
                 "".to_string()
             };
 
+            let async_runtime_intrinsics = if self.needs_async_runtime {
+                r#"
+            @kotlin.wasm.WasmImport("\$root", "[waitable-set-new]")
+            private external fun cmWaitableSetNew(): Int
+
+            @kotlin.wasm.WasmImport("\$root", "[waitable-join]")
+            private external fun cmWaitableJoin(waitable: Int, set: Int)
+
+            @kotlin.wasm.WasmImport("\$root", "[waitable-set-wait]")
+            private external fun cmWaitableSetWait(set: Int, payloadPtr: Int): Int
+
+            @kotlin.wasm.WasmImport("\$root", "[waitable-set-poll]")
+            private external fun cmWaitableSetPoll(set: Int, payloadPtr: Int): Int
+
+            @kotlin.wasm.WasmImport("\$root", "[waitable-set-drop]")
+            private external fun cmWaitableSetDrop(set: Int)
+
+            @kotlin.wasm.WasmImport("\$root", "[context-get-0]")
+            private external fun cmContextGet0(): Int
+
+            @kotlin.wasm.WasmImport("\$root", "[context-set-0]")
+            private external fun cmContextSet0(value: Int)
+
+            @kotlin.wasm.WasmImport("\$root", "[subtask-drop]")
+            private external fun cmSubtaskDrop(subtask: Int)
+
+            @kotlin.wasm.WasmImport("\$root", "[subtask-cancel]")
+            private external fun cmSubtaskCancel(subtask: Int): Int
+                "#
+            } else {
+                r#"
+            private fun cmWaitableSetNew(): Int = error("async runtime not enabled")
+            private fun cmWaitableJoin(waitable: Int, set: Int): Unit = error("async runtime not enabled")
+            private fun cmWaitableSetWait(set: Int, payloadPtr: Int): Int = error("async runtime not enabled")
+            private fun cmWaitableSetPoll(set: Int, payloadPtr: Int): Int = error("async runtime not enabled")
+            private fun cmWaitableSetDrop(set: Int): Unit = error("async runtime not enabled")
+            private fun cmContextGet0(): Int = 0
+            private fun cmContextSet0(value: Int) {}
+            private fun cmSubtaskDrop(subtask: Int): Unit = error("async runtime not enabled")
+            private fun cmSubtaskCancel(subtask: Int): Int = error("async runtime not enabled")
+                "#
+            };
+
+            let task_cancel_intrinsic = if self.has_async_export {
+                r#"
+            @kotlin.wasm.WasmImport("[export]\$root", "[task-cancel]")
+            private external fun cmTaskCancel()
+                "#
+            } else {
+                r#"
+            private fun cmTaskCancel(): Unit = error("async export not enabled")
+                "#
+            };
+
+            let error_context_intrinsics = if self.needs_error_context {
+                r#"
+            @kotlin.wasm.WasmImport("\$root", "[error-context-new-utf8]")
+            private external fun cmErrorContextNewUtf8(ptr: Int, len: Int): Int
+
+            @kotlin.wasm.WasmImport("\$root", "[error-context-drop]")
+            private external fun cmErrorContextDrop(handle: Int)
+
+            @kotlin.wasm.WasmImport("\$root", "[error-context-debug-message-utf8]")
+            private external fun cmErrorContextDebugMessageUtf8(handle: Int, retPtr: Int)
+                "#
+            } else {
+                r#"
+            private fun cmErrorContextNewUtf8(ptr: Int, len: Int): Int = error("error-context not enabled")
+            private fun cmErrorContextDrop(handle: Int): Unit = error("error-context not enabled")
+            private fun cmErrorContextDebugMessageUtf8(handle: Int, retPtr: Int): Unit = error("error-context not enabled")
+                "#
+            };
+
             wit_bindgen_core::generated_preamble(&mut support_kt_str, version);
-            uwriteln!(support_kt_str, "{}", file_prelude(support_kt_package.as_str()));
+            uwriteln!(
+                support_kt_str,
+                "{}",
+                file_prelude(support_kt_package.as_str())
+            );
             uwriteln!(support_kt_str,
                 "
+                import kotlin.coroutines.*
                 import kotlin.wasm.unsafe.*
 
             {user_vis_or_empty}class ComponentException(val value: Any?) : Throwable()
+            {user_vis_or_empty}class ComponentStreamDroppedException : Throwable(\"Component stream or future peer dropped\")
+            {user_vis_or_empty}class ComponentOperationCancelledException : Throwable(\"Component async operation cancelled\")
+
+            /** Result of a concurrently running operation started with [AsyncSupport.async]. */
+            {user_vis_or_empty}class Deferred<T> internal constructor() {{
+                internal var result: Result<T>? = null
+                internal var waiters: MutableList<Continuation<Unit>>? = null
+
+                val isDone: Boolean get() = result != null
+
+                suspend fun await(): T {{
+                    if (result == null) {{
+                        suspendCoroutine<Unit> {{ cont ->
+                            (waiters ?: mutableListOf<Continuation<Unit>>().also {{ waiters = it }}).add(cont)
+                        }}
+                    }}
+                    return result!!.getOrThrow()
+                }}
+            }}
 
             {user_vis_or_empty}sealed interface Option<out T> {{
                 class Some<T2>(val value: T2) : Option<T2>
@@ -746,7 +966,45 @@ impl WorldGenerator for Kotlin {
             {user_vis_or_empty}fun STRING_FROM_MEM(addr: Int, len: Int): String =
                 loadByteArray(addr.ptr, len).decodeToString()
 
-            {user_vis_or_empty}fun MALLOC(size: Int, align: Int): Int = TODO()
+            {user_vis_or_empty}fun MALLOC(size: Int, align: Int): Int =
+                if (size <= 0) 0 else componentModelRealloc(0, 0, size)
+
+            {user_vis_or_internal}class HeapMemoryAllocator {{
+                private val allocations = mutableListOf<Pair<Int, Int>>()
+
+                fun allocate(size: Int): Pointer {{
+                    if (size <= 0) return Pointer(0u)
+                    val addr = componentModelRealloc(0, 0, size)
+                    allocations.add(Pair(addr, size))
+                    return addr.ptr
+                }}
+
+                fun writeToLinearMemory(value: String): Pointer =
+                    writeToLinearMemory(value.encodeToByteArray())
+
+                fun writeToLinearMemory(array: ByteArray): Pointer {{
+                    val pointer = allocate(array.size)
+                    var currentPointer = pointer
+                    array.forEach {{
+                        currentPointer.storeByte(it)
+                        currentPointer += 1
+                    }}
+                    return pointer
+                }}
+
+                fun freeAll() {{
+                    for (i in allocations.indices.reversed()) {{
+                        val (addr, size) = allocations[i]
+                        if (addr != 0 && size > 0) {{
+                            try {{
+                                componentModelRealloc(addr, size, 0)
+                            }} catch (_: NotImplementedError) {{
+                            }}
+                        }}
+                    }}
+                    allocations.clear()
+                }}
+            }}
 
             {user_vis_or_empty}val Int.ptr: Pointer
                 get() = Pointer(this.toUInt())
@@ -812,6 +1070,632 @@ impl WorldGenerator for Kotlin {
                 override fun toString(): String {{
                     return \"RepTable(firstVacant=${{firstVacant}}, list = $list)\"
                 }}
+            }}
+
+            {async_runtime_intrinsics}
+            {task_cancel_intrinsic}
+            {error_context_intrinsics}
+
+            {user_vis_or_empty}object AsyncSupport {{
+                internal const val CALLBACK_CODE_EXIT: Int = 0
+                internal const val CALLBACK_CODE_YIELD: Int = 1
+                internal const val CALLBACK_CODE_WAIT: Int = 2
+
+                internal const val EVENT_NONE: Int = 0
+                internal const val EVENT_SUBTASK: Int = 1
+                internal const val EVENT_STREAM_READ: Int = 2
+                internal const val EVENT_STREAM_WRITE: Int = 3
+                internal const val EVENT_FUTURE_READ: Int = 4
+                internal const val EVENT_FUTURE_WRITE: Int = 5
+                internal const val EVENT_CANCELLED: Int = 6
+
+                internal const val SUBTASK_STARTING: Int = 0
+                internal const val SUBTASK_STARTED: Int = 1
+                internal const val SUBTASK_RETURNED: Int = 2
+                internal const val SUBTASK_STARTED_CANCELLED: Int = 3
+                internal const val SUBTASK_RETURNED_CANCELLED: Int = 4
+
+                internal const val STREAM_BLOCKED: Int = -1
+                internal const val STREAM_COMPLETED: Int = 0
+                internal const val STREAM_DROPPED: Int = 1
+                internal const val STREAM_CANCELLED: Int = 2
+
+                private var activeTaskCount: Int = 0
+
+                internal fun hasActiveTasks(): Boolean = activeTaskCount > 0
+
+                private class TaskState(val allocator: HeapMemoryAllocator = HeapMemoryAllocator()) {{
+                    var waitableSet: Int = 0
+                    val waiters = mutableMapOf<Int, Continuation<Int>>()
+                    val readyQueue = ArrayDeque<() -> Unit>()
+                    var mainDone: Boolean = false
+                    var backgroundTasks: Int = 0
+                    var taskReturned: Boolean = false
+                    var taskFailure: Throwable? = null
+
+                    fun ensureWaitableSet(): Int {{
+                        if (waitableSet == 0) {{
+                            waitableSet = cmWaitableSetNew()
+                        }}
+                        return waitableSet
+                    }}
+
+                    fun drainReady() {{
+                        while (readyQueue.isNotEmpty()) {{
+                            val next = readyQueue.removeFirst()
+                            next()
+                        }}
+                    }}
+
+                    fun isFinished(): Boolean =
+                        mainDone && backgroundTasks == 0 && waiters.isEmpty() && readyQueue.isEmpty()
+
+                    fun cleanup() {{
+                        if (waitableSet != 0) {{
+                            for (waitable in waiters.keys.toList()) {{
+                                cmWaitableJoin(waitable, 0)
+                            }}
+                            waiters.clear()
+                            cmWaitableSetDrop(waitableSet)
+                            waitableSet = 0
+                        }}
+                        allocator.freeAll()
+                    }}
+                }}
+
+                private var fallbackState: TaskState? = null
+
+                private fun currentTaskState(): TaskState {{
+                    val slot = cmContextGet0()
+                    if (slot != 0) {{
+                        return RepTable.get(slot - 1) as TaskState
+                    }}
+                    return fallbackState ?: error(\"No active component async task\")
+                }}
+
+                internal fun markTaskReturned() {{
+                    val slot = cmContextGet0()
+                    if (slot != 0) {{
+                        (RepTable.get(slot - 1) as TaskState).taskReturned = true
+                    }} else {{
+                        fallbackState?.taskReturned = true
+                    }}
+                }}
+
+                internal fun startTask(block: suspend (HeapMemoryAllocator) -> Unit): Int {{
+                    val state = TaskState()
+                    activeTaskCount += 1
+                    val rep = RepTable.add(state)
+                    cmContextSet0(rep + 1)
+
+                    val suspendBlock: suspend () -> Unit = {{ block(state.allocator) }}
+                    suspendBlock.startCoroutine(object : Continuation<Unit> {{
+                        override val context: CoroutineContext = EmptyCoroutineContext
+                        override fun resumeWith(result: Result<Unit>) {{
+                            state.mainDone = true
+                            result.exceptionOrNull()?.let {{ err ->
+                                if (err is ComponentOperationCancelledException) {{
+                                    if (!state.taskReturned) {{
+                                        state.taskReturned = true
+                                        cmTaskCancel()
+                                    }}
+                                }} else {{
+                                    state.taskFailure = err
+                                }}
+                            }}
+                        }}
+                    }})
+
+                    return stepCurrentTask(state, rep)
+                }}
+
+                internal fun callback(event0: Int, event1: Int, event2: Int): Int {{
+                    val slot = cmContextGet0()
+                    check(slot != 0) {{ \"Async callback invoked without task context\" }}
+                    val rep = slot - 1
+                    val state = RepTable.get(rep) as TaskState
+
+                    when (event0) {{
+                        EVENT_NONE -> {{}}
+                        EVENT_CANCELLED -> {{
+                            val pending = state.waiters.values.toList()
+                            for (waitable in state.waiters.keys.toList()) {{
+                                cmWaitableJoin(waitable, 0)
+                            }}
+                            state.waiters.clear()
+                            for (cont in pending) {{
+                                cont.resumeWithException(ComponentOperationCancelledException())
+                            }}
+                            if (!state.taskReturned) {{
+                                state.taskReturned = true
+                                cmTaskCancel()
+                            }}
+                        }}
+                        EVENT_SUBTASK,
+                        EVENT_STREAM_READ,
+                        EVENT_STREAM_WRITE,
+                        EVENT_FUTURE_READ,
+                        EVENT_FUTURE_WRITE -> {{
+                            cmWaitableJoin(event1, 0)
+                            val cont = state.waiters.remove(event1)
+                            cont?.resume(event2)
+                        }}
+                        else -> error(\"Unknown component async event: $event0\")
+                    }}
+
+                    return stepCurrentTask(state, rep)
+                }}
+
+                private fun stepCurrentTask(state: TaskState, rep: Int): Int {{
+                    state.drainReady()
+                    state.taskFailure?.let {{ err ->
+                        cmContextSet0(0)
+                        RepTable.remove(rep)
+                        state.cleanup()
+                        activeTaskCount -= 1
+                        throw err
+                    }}
+                    if (state.isFinished()) {{
+                        cmContextSet0(0)
+                        RepTable.remove(rep)
+                        state.cleanup()
+                        activeTaskCount -= 1
+                        return CALLBACK_CODE_EXIT
+                    }}
+                    if (state.readyQueue.isNotEmpty()) {{
+                        return CALLBACK_CODE_YIELD
+                    }}
+                    val ws = state.ensureWaitableSet()
+                    return CALLBACK_CODE_WAIT or (ws shl 4)
+                }}
+
+                fun spawn(block: suspend () -> Unit) {{
+                    val state = currentTaskState()
+                    state.backgroundTasks += 1
+                    state.readyQueue.addLast {{
+                        block.startCoroutine(object : Continuation<Unit> {{
+                            override val context: CoroutineContext = EmptyCoroutineContext
+                            override fun resumeWith(result: Result<Unit>) {{
+                                state.backgroundTasks -= 1
+                                result.exceptionOrNull()?.let {{ err ->
+                                    if (err !is ComponentOperationCancelledException) {{
+                                        state.taskFailure = err
+                                    }}
+                                }}
+                            }}
+                        }})
+                    }}
+                }}
+
+                /** Runs [block] concurrently with the caller; its result is available via [Deferred.await]. */
+                fun <T> async(block: suspend () -> T): Deferred<T> {{
+                    val deferred = Deferred<T>()
+                    val state = currentTaskState()
+                    state.backgroundTasks += 1
+                    state.readyQueue.addLast {{
+                        block.startCoroutine(object : Continuation<T> {{
+                            override val context: CoroutineContext = EmptyCoroutineContext
+                            override fun resumeWith(result: Result<T>) {{
+                                state.backgroundTasks -= 1
+                                deferred.result = result
+                                val toResume = deferred.waiters
+                                deferred.waiters = null
+                                toResume?.forEach {{ it.resume(Unit) }}
+                            }}
+                        }})
+                    }}
+                    return deferred
+                }}
+
+                fun <T> blockOn(block: suspend () -> T): T {{
+                    val prevFallback = fallbackState
+                    val prevSlot = cmContextGet0()
+                    if (prevSlot != 0) {{
+                        cmContextSet0(0)
+                    }}
+                    val state = TaskState()
+                    fallbackState = state
+                    activeTaskCount += 1
+                    var finalResult: Result<T>? = null
+
+                    try {{
+                        block.startCoroutine(object : Continuation<T> {{
+                            override val context: CoroutineContext = EmptyCoroutineContext
+                            override fun resumeWith(result: Result<T>) {{
+                                state.mainDone = true
+                                finalResult = result
+                            }}
+                        }})
+
+                        kotlin.wasm.unsafe.withScopedMemoryAllocator {{ pollAlloc ->
+                            val payloadPtr = pollAlloc.allocate(8).address.toInt()
+                            while (!state.isFinished() && state.taskFailure == null) {{
+                                state.drainReady()
+                                if (state.isFinished() || state.taskFailure != null) break
+                                val ws = state.ensureWaitableSet()
+                                val event0 = if (state.readyQueue.isNotEmpty()) {{
+                                    cmWaitableSetPoll(ws, payloadPtr)
+                                }} else {{
+                                    cmWaitableSetWait(ws, payloadPtr)
+                                }}
+                                if (event0 != EVENT_NONE) {{
+                                    val event1 = payloadPtr.ptr.loadInt()
+                                    val event2 = (payloadPtr + 4).ptr.loadInt()
+                                    cmWaitableJoin(event1, 0)
+                                    val cont = state.waiters.remove(event1)
+                                    cont?.resume(event2)
+                                }}
+                            }}
+                        }}
+
+                        state.taskFailure?.let {{ throw it }}
+                        return finalResult!!.getOrThrow()
+                    }} finally {{
+                        state.cleanup()
+                        activeTaskCount -= 1
+                        fallbackState = prevFallback
+                        if (prevSlot != 0) {{
+                            cmContextSet0(prevSlot)
+                        }}
+                    }}
+                }}
+
+                internal suspend fun awaitWaitable(waitable: Int): Int {{
+                    val state = currentTaskState()
+                    val ws = state.ensureWaitableSet()
+                    cmWaitableJoin(waitable, ws)
+                    var completed = false
+                    try {{
+                        val code = suspendCoroutine<Int> {{ cont ->
+                            state.waiters[waitable] = cont
+                        }}
+                        completed = true
+                        return code
+                    }} finally {{
+                        if (!completed && state.waiters.remove(waitable) != null) {{
+                            cmWaitableJoin(waitable, 0)
+                        }}
+                    }}
+                }}
+
+                internal suspend fun awaitSubtask(initialStatus: Int) {{
+                    var code = initialStatus and 0xF
+                    if (code == SUBTASK_RETURNED) {{
+                        return
+                    }}
+                    val handle = initialStatus ushr 4
+                    var completed = false
+                    try {{
+                        while (code == SUBTASK_STARTING || code == SUBTASK_STARTED) {{
+                            code = awaitWaitable(handle) and 0xF
+                        }}
+                        if (code == SUBTASK_STARTED_CANCELLED || code == SUBTASK_RETURNED_CANCELLED) {{
+                            completed = true
+                            throw ComponentOperationCancelledException()
+                        }}
+                        completed = true
+                    }} finally {{
+                        if (!completed) {{
+                            val cancelStatus = cmSubtaskCancel(handle) and 0xF
+                            check(
+                                cancelStatus == SUBTASK_RETURNED ||
+                                cancelStatus == SUBTASK_STARTED_CANCELLED ||
+                                cancelStatus == SUBTASK_RETURNED_CANCELLED
+                            ) {{ \"Unexpected subtask cancel status: $cancelStatus\" }}
+                        }}
+                        cmSubtaskDrop(handle)
+                    }}
+                }}
+            }}
+
+            {user_vis_or_internal}class FutureVTable<T>(
+                val payloadSize: Int,
+                val payloadAlign: Int,
+                val newHandle: () -> Long,
+                val startRead: (Int, Int) -> Int,
+                val startWrite: (Int, Int) -> Int,
+                val cancelRead: (Int) -> Int,
+                val cancelWrite: (Int) -> Int,
+                val dropReadable: (Int) -> Unit,
+                val dropWritable: (Int) -> Unit,
+                val lift: (Int) -> T,
+                val lower: (HeapMemoryAllocator, T, Int) -> Unit,
+            )
+
+            {user_vis_or_internal}class StreamVTable<T>(
+                val payloadSize: Int,
+                val payloadAlign: Int,
+                val newHandle: () -> Long,
+                val startRead: (Int, Int, Int) -> Int,
+                val startWrite: (Int, Int, Int) -> Int,
+                val cancelRead: (Int) -> Int,
+                val cancelWrite: (Int) -> Int,
+                val dropReadable: (Int) -> Unit,
+                val dropWritable: (Int) -> Unit,
+                val lift: (Int) -> T,
+                val lower: (HeapMemoryAllocator, T, Int) -> Unit,
+            )
+
+            {user_vis_or_empty}class FutureReader<T> internal constructor(
+                internal var handle: Int,
+                private val vtable: FutureVTable<T>,
+            ) : AutoCloseable {{
+                internal fun takeHandle(): Int {{
+                    check(handle != 0) {{ \"FutureReader handle already consumed or closed\" }}
+                    val h = handle
+                    handle = 0
+                    return h
+                }}
+
+                suspend fun read(): T {{
+                    check(handle != 0) {{ \"FutureReader is closed\" }}
+                    val alloc = HeapMemoryAllocator()
+                    val buf = if (vtable.payloadSize > 0) alloc.allocate(vtable.payloadSize).address.toInt() else 0
+                    var finished = false
+                    try {{
+                        var status = vtable.startRead(handle, buf)
+                        if (status == AsyncSupport.STREAM_BLOCKED) {{
+                            status = AsyncSupport.awaitWaitable(handle)
+                        }}
+                        finished = true
+                        return when (status and 0xF) {{
+                            AsyncSupport.STREAM_COMPLETED -> {{
+                                val value = vtable.lift(buf)
+                                close()
+                                value
+                            }}
+                            AsyncSupport.STREAM_DROPPED -> {{
+                                close()
+                                throw ComponentStreamDroppedException()
+                            }}
+                            AsyncSupport.STREAM_CANCELLED -> {{
+                                throw ComponentOperationCancelledException()
+                            }}
+                            else -> error(\"Unexpected future-read status: $status\")
+                        }}
+                    }} finally {{
+                        if (!finished && handle != 0) {{
+                            vtable.cancelRead(handle)
+                        }}
+                        alloc.freeAll()
+                    }}
+                }}
+
+                override fun close() {{
+                    if (handle != 0) {{
+                        val h = handle
+                        handle = 0
+                        vtable.dropReadable(h)
+                    }}
+                }}
+            }}
+
+            {user_vis_or_empty}class FutureWriter<T> internal constructor(
+                internal var handle: Int,
+                private val vtable: FutureVTable<T>,
+            ) : AutoCloseable {{
+                suspend fun write(value: T): Boolean {{
+                    check(handle != 0) {{ \"FutureWriter is closed\" }}
+                    val alloc = HeapMemoryAllocator()
+                    val buf = if (vtable.payloadSize > 0) alloc.allocate(vtable.payloadSize).address.toInt() else 0
+                    vtable.lower(alloc, value, buf)
+                    var finished = false
+                    try {{
+                        var status = vtable.startWrite(handle, buf)
+                        if (status == AsyncSupport.STREAM_BLOCKED) {{
+                            status = AsyncSupport.awaitWaitable(handle)
+                        }}
+                        finished = true
+                        return when (status and 0xF) {{
+                            AsyncSupport.STREAM_COMPLETED -> {{
+                                close()
+                                true
+                            }}
+                            AsyncSupport.STREAM_DROPPED -> {{
+                                close()
+                                false
+                            }}
+                            AsyncSupport.STREAM_CANCELLED -> {{
+                                throw ComponentOperationCancelledException()
+                            }}
+                            else -> error(\"Unexpected future-write status: $status\")
+                        }}
+                    }} finally {{
+                        if (!finished && handle != 0) {{
+                            vtable.cancelWrite(handle)
+                        }}
+                        alloc.freeAll()
+                    }}
+                }}
+
+                override fun close() {{
+                    if (handle != 0) {{
+                        val h = handle
+                        handle = 0
+                        vtable.dropWritable(h)
+                    }}
+                }}
+            }}
+
+            {user_vis_or_empty}class StreamReader<T> internal constructor(
+                internal var handle: Int,
+                private val vtable: StreamVTable<T>,
+            ) : AutoCloseable {{
+                internal fun takeHandle(): Int {{
+                    check(handle != 0) {{ \"StreamReader handle already consumed or closed\" }}
+                    val h = handle
+                    handle = 0
+                    return h
+                }}
+
+                suspend fun read(maxCount: Int = 1): List<T>? {{
+                    if (handle == 0) return null
+                    require(maxCount >= 0) {{ \"maxCount must be non-negative\" }}
+                    val alloc = HeapMemoryAllocator()
+                    val totalBytes = vtable.payloadSize * maxCount
+                    val buf = if (totalBytes > 0) alloc.allocate(totalBytes).address.toInt() else 0
+                    var finished = false
+                    try {{
+                        var status = vtable.startRead(handle, buf, maxCount)
+                        if (status == AsyncSupport.STREAM_BLOCKED) {{
+                            status = AsyncSupport.awaitWaitable(handle)
+                        }}
+                        finished = true
+                        val code = status and 0xF
+                        val count = status ushr 4
+                        return when (code) {{
+                            AsyncSupport.STREAM_COMPLETED -> {{
+                                val items = ArrayList<T>(count)
+                                for (i in 0 until count) {{
+                                    items.add(vtable.lift(buf + i * vtable.payloadSize))
+                                }}
+                                items
+                            }}
+                            AsyncSupport.STREAM_DROPPED -> {{
+                                val items = ArrayList<T>(count)
+                                for (i in 0 until count) {{
+                                    items.add(vtable.lift(buf + i * vtable.payloadSize))
+                                }}
+                                close()
+                                if (count > 0) items else null
+                            }}
+                            AsyncSupport.STREAM_CANCELLED -> {{
+                                throw ComponentOperationCancelledException()
+                            }}
+                            else -> error(\"Unexpected stream-read status: $status\")
+                        }}
+                    }} finally {{
+                        if (!finished && handle != 0) {{
+                            vtable.cancelRead(handle)
+                        }}
+                        alloc.freeAll()
+                    }}
+                }}
+
+                suspend fun readOne(): T? {{
+                    while (handle != 0) {{
+                        val batch = read(1) ?: return null
+                        if (batch.isNotEmpty()) return batch[0]
+                    }}
+                    return null
+                }}
+
+                override fun close() {{
+                    if (handle != 0) {{
+                        val h = handle
+                        handle = 0
+                        vtable.dropReadable(h)
+                    }}
+                }}
+            }}
+
+            {user_vis_or_empty}class StreamWriter<T> internal constructor(
+                internal var handle: Int,
+                private val vtable: StreamVTable<T>,
+            ) : AutoCloseable {{
+                suspend fun write(values: List<T>): Int {{
+                    // a reader drop closes this end, so later writes report the drop
+                    if (handle == 0) return -1
+                    val alloc = HeapMemoryAllocator()
+                    val totalBytes = vtable.payloadSize * values.size
+                    val buf = if (totalBytes > 0) alloc.allocate(totalBytes).address.toInt() else 0
+                    for (i in values.indices) {{
+                        vtable.lower(alloc, values[i], buf + i * vtable.payloadSize)
+                    }}
+                    var finished = false
+                    try {{
+                        var status = vtable.startWrite(handle, buf, values.size)
+                        if (status == AsyncSupport.STREAM_BLOCKED) {{
+                            status = AsyncSupport.awaitWaitable(handle)
+                        }}
+                        finished = true
+                        val code = status and 0xF
+                        val count = status ushr 4
+                        return when (code) {{
+                            AsyncSupport.STREAM_COMPLETED -> count
+                            AsyncSupport.STREAM_DROPPED -> {{
+                                close()
+                                if (count > 0) count else -1
+                            }}
+                            AsyncSupport.STREAM_CANCELLED -> {{
+                                throw ComponentOperationCancelledException()
+                            }}
+                            else -> error(\"Unexpected stream-write status: $status\")
+                        }}
+                    }} finally {{
+                        if (!finished && handle != 0) {{
+                            vtable.cancelWrite(handle)
+                        }}
+                        alloc.freeAll()
+                    }}
+                }}
+
+                suspend fun writeAll(values: List<T>): Boolean {{
+                    var offset = 0
+                    while (offset < values.size) {{
+                        if (handle == 0) return false
+                        val written = write(values.subList(offset, values.size))
+                        if (written < 0) return false
+                        offset += written
+                    }}
+                    return true
+                }}
+
+                suspend fun writeOne(value: T): Boolean = writeAll(listOf(value))
+
+                override fun close() {{
+                    if (handle != 0) {{
+                        val h = handle
+                        handle = 0
+                        vtable.dropWritable(h)
+                    }}
+                }}
+            }}
+
+            {user_vis_or_internal}fun <T> createFuture(vtable: FutureVTable<T>): Pair<FutureWriter<T>, FutureReader<T>> {{
+                val packed = vtable.newHandle()
+                val readable = packed.toInt()
+                val writable = (packed ushr 32).toInt()
+                return Pair(FutureWriter(writable, vtable), FutureReader(readable, vtable))
+            }}
+
+            {user_vis_or_internal}fun <T> createStream(vtable: StreamVTable<T>): Pair<StreamWriter<T>, StreamReader<T>> {{
+                val packed = vtable.newHandle()
+                val readable = packed.toInt()
+                val writable = (packed ushr 32).toInt()
+                return Pair(StreamWriter(writable, vtable), StreamReader(readable, vtable))
+            }}
+
+            {user_vis_or_empty}class ErrorContext internal constructor(internal var handle: Int) : AutoCloseable {{
+                constructor(debugMessage: String) : this(
+                    kotlin.wasm.unsafe.withScopedMemoryAllocator {{ allocator ->
+                        val bytes = debugMessage.encodeToByteArray()
+                        val ptr = allocator.writeToLinearMemory(bytes).address.toInt()
+                        cmErrorContextNewUtf8(ptr, bytes.size)
+                    }}
+                )
+
+                fun debugMessage(): String {{
+                    check(handle != 0) {{ \"ErrorContext is closed\" }}
+                    return kotlin.wasm.unsafe.withScopedMemoryAllocator {{ allocator ->
+                        val retPtr = allocator.allocate(8).address.toInt()
+                        cmErrorContextDebugMessageUtf8(handle, retPtr)
+                        val strPtr = retPtr.ptr.loadInt()
+                        val strLen = (retPtr + 4).ptr.loadInt()
+                        STRING_FROM_MEM(strPtr, strLen)
+                    }}
+                }}
+
+                override fun close() {{
+                    if (handle != 0) {{
+                        val h = handle
+                        handle = 0
+                        cmErrorContextDrop(h)
+                    }}
+                }}
+
+                override fun toString(): String =
+                    if (handle != 0) \"ErrorContext(${{debugMessage()}})\" else \"ErrorContext(<closed>)\"
             }}
 
             // Annotations
@@ -917,15 +1801,31 @@ impl Kotlin {
         // TODO don't emit the companion object if there are no functions
         for (_name, func) in resolve.interfaces[referenced_interface_id].functions.iter() {
             // TODO non-freestanding
-            if func.kind == FunctionKind::Freestanding {
+            if matches!(
+                func.kind,
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
+            ) {
                 if outside_kind.is_imported() {
-                    let private_src_imported_fn_name = r#gen.push_import_private_src_impl(func);
+                    let is_async = r#gen.is_func_async(func, true);
+                    r#gen.ensure_future_and_stream_vtables("", func);
+                    let private_src_imported_fn_name =
+                        r#gen.push_import_private_src_impl(func, is_async);
 
-                    r#gen.push_import_adapter_impl(&func, true, &private_src_imported_fn_name);
+                    r#gen.push_import_adapter_impl(
+                        &func,
+                        true,
+                        &private_src_imported_fn_name,
+                        is_async,
+                    );
                 }
                 if outside_kind.is_exported() {
+                    let is_async = r#gen.is_func_async(func, false);
+                    r#gen.ensure_future_and_stream_vtables("[export]", func);
                     // don't need to write anything to the actual source
-                    r#gen.push_export_stubs_and_private_src_impl(func);
+                    r#gen.push_export_stubs_and_private_src_impl(func, is_async);
                 }
             }
         }
@@ -939,8 +1839,15 @@ impl Kotlin {
         // write all the functions again as a declaration only, after closing the companion obj
         for (_name, func) in resolve.interfaces[referenced_interface_id].functions.iter() {
             // TODO non-freestanding
-            if func.kind == FunctionKind::Freestanding {
-                let kotlin_sig = r#gen.kotlin_signature(func, true, false);
+            if matches!(
+                func.kind,
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
+            ) {
+                let is_async = r#gen.is_func_async(func, outside_kind.is_imported());
+                let kotlin_sig = r#gen.kotlin_signature(func, true, false, is_async);
                 r#gen.src.push_str(&kotlin_sig);
                 r#gen.src.push_str("\n");
             }
@@ -1202,14 +2109,30 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
 
         for f in &functions {
             match f.kind {
-                FunctionKind::Method(id) | FunctionKind::Constructor(id) if id == type_id => {
+                FunctionKind::Method(id)
+                | FunctionKind::AsyncMethod(id)
+                | FunctionKind::MethodGetter(id)
+                | FunctionKind::MethodSetter(id)
+                | FunctionKind::Constructor(id)
+                    if id == type_id =>
+                {
                     if self.outside_kind.is_imported() {
-                        let private_src_imported_fn_name = self.push_import_private_src_impl(f);
+                        let is_async = self.is_func_async(f, true);
+                        self.ensure_future_and_stream_vtables("", f);
+                        let private_src_imported_fn_name =
+                            self.push_import_private_src_impl(f, is_async);
 
-                        self.push_import_adapter_impl(&f, false, &private_src_imported_fn_name);
+                        self.push_import_adapter_impl(
+                            &f,
+                            false,
+                            &private_src_imported_fn_name,
+                            is_async,
+                        );
                     } else {
                         // TODO handle the imported and exporetd case
-                        self.push_export_stubs_and_private_src_impl(f);
+                        let is_async = self.is_func_async(f, false);
+                        self.ensure_future_and_stream_vtables("[export]", f);
+                        self.push_export_stubs_and_private_src_impl(f, is_async);
 
                         // only non-constructors can be marked abstract, constructors are implicitly abstract in an abstract class
                         // only in abstract classes, i.e. TODO only when its just an export, not export and import
@@ -1218,10 +2141,21 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
                             continue;
                         }
                         uwrite!(self.src, "abstract ");
-                        uwriteln!(self.src, "{}", self.kotlin_signature(f, false, false));
+                        uwriteln!(
+                            self.src,
+                            "{}",
+                            self.kotlin_signature(f, false, false, is_async)
+                        );
                     }
                 }
-                FunctionKind::Static(_) => has_static_functions = true,
+                FunctionKind::Static(id)
+                | FunctionKind::AsyncStatic(id)
+                | FunctionKind::StaticGetter(id)
+                | FunctionKind::StaticSetter(id)
+                    if id == type_id =>
+                {
+                    has_static_functions = true;
+                }
                 _ => {}
             }
         }
@@ -1235,16 +2169,26 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
                 uwriteln!(self.export_stubs_src, "companion object : Statics {{");
             }
 
-            functions.retain(|f| {
-                match f.kind {
-                    FunctionKind::Static(id) if id == type_id => {
-                        uwriteln!(self.src, "{}", self.kotlin_signature(f, false, false));
-                        // retain
-                        true
-                    }
-                    _ => false,
+            let is_import_resource = self.outside_kind.is_imported();
+            let mut static_sigs = Vec::new();
+            functions.retain(|f| match f.kind {
+                FunctionKind::Static(id)
+                | FunctionKind::AsyncStatic(id)
+                | FunctionKind::StaticGetter(id)
+                | FunctionKind::StaticSetter(id)
+                    if id == type_id =>
+                {
+                    true
                 }
+                _ => false,
             });
+            for f in &functions {
+                let is_async = self.is_func_async(f, is_import_resource);
+                static_sigs.push(self.kotlin_signature(f, false, false, is_async));
+            }
+            for sig in static_sigs {
+                uwriteln!(self.src, "{sig}");
+            }
             // these are now all static functions of the type_id as matched above
             let matching_static_functions = functions;
 
@@ -1257,12 +2201,22 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
 
             for f in &matching_static_functions {
                 if self.outside_kind.is_imported() {
-                    let private_src_imported_fn_name = self.push_import_private_src_impl(f);
+                    let is_async = self.is_func_async(f, true);
+                    self.ensure_future_and_stream_vtables("", f);
+                    let private_src_imported_fn_name =
+                        self.push_import_private_src_impl(f, is_async);
 
-                    self.push_import_adapter_impl(&f, true, &private_src_imported_fn_name);
+                    self.push_import_adapter_impl(
+                        &f,
+                        true,
+                        &private_src_imported_fn_name,
+                        is_async,
+                    );
                 }
                 if self.outside_kind.is_exported() {
-                    self.push_export_stubs_and_private_src_impl(f);
+                    let is_async = self.is_func_async(f, false);
+                    self.ensure_future_and_stream_vtables("[export]", f);
+                    self.push_export_stubs_and_private_src_impl(f, is_async);
                 }
             }
 
@@ -1447,13 +2401,9 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
         unimplemented!()
     }
 
-    fn type_future(&mut self, id: TypeId, name: &str, ty: &Option<Type>, docs: &Docs) {
-        unimplemented!()
-    }
+    fn type_future(&mut self, _id: TypeId, _name: &str, _ty: &Option<Type>, _docs: &Docs) {}
 
-    fn type_stream(&mut self, id: TypeId, name: &str, ty: &Option<Type>, docs: &Docs) {
-        unimplemented!()
-    }
+    fn type_stream(&mut self, _id: TypeId, _name: &str, _ty: &Option<Type>, _docs: &Docs) {}
 
     fn type_map(&mut self, id: TypeId, name: &str, key: &Type, value: &Type, docs: &Docs) {
         unimplemented!()
@@ -1545,7 +2495,7 @@ impl InterfaceGenerator<'_> {
             Type::String => dst.push_str("kotlin.String"),
             Type::Id(id) => self.push_type_id_name(id, dst),
             Type::ErrorContext => {
-                unimplemented!()
+                dst.push_str(&self.r#gen.opts.support_package_fqn("ErrorContext"));
             }
         }
     }
@@ -1658,8 +2608,30 @@ impl InterfaceGenerator<'_> {
                 self.push_type_name(ty, dst);
                 dst.push_str(">");
             }
-            TypeDefKind::Future(_) => unimplemented!(),
-            TypeDefKind::Stream(_) => unimplemented!(),
+            TypeDefKind::Future(payload) => {
+                uwrite!(
+                    dst,
+                    "{}<",
+                    self.r#gen.opts.support_package_fqn("FutureReader")
+                );
+                match payload {
+                    Some(ty) => self.push_type_name(ty, dst),
+                    None => dst.push_str("kotlin.Unit"),
+                }
+                dst.push_str(">");
+            }
+            TypeDefKind::Stream(payload) => {
+                uwrite!(
+                    dst,
+                    "{}<",
+                    self.r#gen.opts.support_package_fqn("StreamReader")
+                );
+                match payload {
+                    Some(ty) => self.push_type_name(ty, dst),
+                    None => dst.push_str("kotlin.Unit"),
+                }
+                dst.push_str(">");
+            }
             TypeDefKind::Handle(Handle::Own(resource)) => {
                 self.push_type_name(&Type::Id(*resource), dst);
             }
@@ -1677,7 +2649,212 @@ impl InterfaceGenerator<'_> {
     }
 
     fn kotlin_fun_name(&self, func: &Function) -> String {
-        to_kotlin_identifier(func.item_name())
+        match func.kind.accessor() {
+            Some(AccessorKind::Getter) => {
+                to_kotlin_identifier(&format!("get-{}", func.item_name()))
+            }
+            Some(AccessorKind::Setter) => {
+                to_kotlin_identifier(&format!("set-{}", func.item_name()))
+            }
+            None => to_kotlin_identifier(func.item_name()),
+        }
+    }
+
+    fn is_func_async(&mut self, func: &Function, is_import: bool) -> bool {
+        if matches!(func.kind, FunctionKind::Constructor(_)) {
+            return false;
+        }
+        let is_async = self.r#gen.opts.async_.is_async(
+            self.resolve,
+            self.referenced_interface.world_key.as_ref(),
+            func,
+            is_import,
+        );
+        if is_async {
+            self.r#gen.needs_async_runtime = true;
+        }
+        is_async
+    }
+
+    fn ensure_future_and_stream_vtables(&mut self, prefix: &str, func: &Function) {
+        let found = func.find_futures_and_streams(self.resolve);
+        if found.is_empty() {
+            return;
+        }
+        self.r#gen.needs_async_runtime = true;
+        let fq_wit_name = self.referenced_interface.name_info.fq_wit_name.clone();
+        let import_module = format!("{prefix}{fq_wit_name}");
+
+        for (index, ty_id) in found.into_iter().enumerate() {
+            if self.r#gen.future_stream_vtables.contains_key(&ty_id) {
+                continue;
+            }
+
+            let (is_future, payload) = match &self.resolve.types[ty_id].kind {
+                TypeDefKind::Future(payload) => (true, *payload),
+                TypeDefKind::Stream(payload) => (false, *payload),
+                _ => unreachable!(),
+            };
+
+            let kind_str = if is_future { "future" } else { "stream" };
+            let vtable_class = if is_future {
+                self.r#gen.opts.support_package_fqn("FutureVTable")
+            } else {
+                self.r#gen.opts.support_package_fqn("StreamVTable")
+            };
+
+            let kt_payload_ty = match &payload {
+                Some(ty) => self.type_name(ty),
+                None => "kotlin.Unit".to_string(),
+            };
+
+            let (payload_size, payload_align) = match &payload {
+                Some(ty) => (
+                    self.r#gen.sizes.size(ty).format("4"),
+                    self.r#gen.sizes.align(ty).align_wasm32().to_string(),
+                ),
+                None => ("0".to_string(), "1".to_string()),
+            };
+
+            let vtable_name = self.r#gen.names.tmp(&format!("__cm_{kind_str}_vtable"));
+            let fn_prefix = self.r#gen.names.tmp(&format!("__cm_{kind_str}_abi"));
+
+            let func_name = &func.name;
+            let (read_write_extra_param, start_rw_lambdas) = if is_future {
+                (
+                    "",
+                    format!(
+                        "startRead = {{ h, p -> {fn_prefix}_read(h, p) }},\n    startWrite = {{ h, p -> {fn_prefix}_write(h, p) }},"
+                    ),
+                )
+            } else {
+                (
+                    ", len: kotlin.Int",
+                    format!(
+                        "startRead = {{ h, p, n -> {fn_prefix}_read(h, p, n) }},\n    startWrite = {{ h, p, n -> {fn_prefix}_write(h, p, n) }},"
+                    ),
+                )
+            };
+
+            let lift_body = match &payload {
+                Some(ty) => {
+                    let mut f = FunctionBindgen::new(self, "INVALID", FunctionKind::Freestanding);
+                    let _ = f.locals.insert("ptr");
+                    let lifted =
+                        abi::lift_from_memory(f.r#gen.resolve, &mut f, "ptr".to_string(), ty);
+                    let src = String::from(f.src);
+                    format!("{src}\nreturn {lifted}")
+                }
+                None => "return kotlin.Unit".to_string(),
+            };
+
+            let heap_alloc_fqn = self.r#gen.opts.support_package_fqn("HeapMemoryAllocator");
+            let lower_body = match &payload {
+                Some(ty) => {
+                    let mut f = FunctionBindgen::new(self, "INVALID", FunctionKind::Freestanding);
+                    let _ = f.locals.insert("allocator");
+                    let _ = f.locals.insert("value");
+                    let _ = f.locals.insert("ptr");
+                    abi::lower_to_memory(
+                        f.r#gen.resolve,
+                        &mut f,
+                        "ptr".to_string(),
+                        "value".to_string(),
+                        ty,
+                    );
+                    String::from(f.src)
+                }
+                None => String::new(),
+            };
+
+            uwriteln!(
+                self.private_top_level_src,
+                r#"
+@kotlin.wasm.WasmImport("{import_module}", "[{kind_str}-new-{index}]{func_name}")
+internal external fun {fn_prefix}_new(): kotlin.Long
+
+@kotlin.wasm.WasmImport("{import_module}", "[{kind_str}-cancel-read-{index}]{func_name}")
+internal external fun {fn_prefix}_cancel_read(handle: kotlin.Int): kotlin.Int
+
+@kotlin.wasm.WasmImport("{import_module}", "[{kind_str}-cancel-write-{index}]{func_name}")
+internal external fun {fn_prefix}_cancel_write(handle: kotlin.Int): kotlin.Int
+
+@kotlin.wasm.WasmImport("{import_module}", "[{kind_str}-drop-readable-{index}]{func_name}")
+internal external fun {fn_prefix}_drop_readable(handle: kotlin.Int): kotlin.Unit
+
+@kotlin.wasm.WasmImport("{import_module}", "[{kind_str}-drop-writable-{index}]{func_name}")
+internal external fun {fn_prefix}_drop_writable(handle: kotlin.Int): kotlin.Unit
+
+@kotlin.wasm.WasmImport("{import_module}", "[async-lower][{kind_str}-read-{index}]{func_name}")
+internal external fun {fn_prefix}_read(handle: kotlin.Int, ptr: kotlin.Int{read_write_extra_param}): kotlin.Int
+
+@kotlin.wasm.WasmImport("{import_module}", "[async-lower][{kind_str}-write-{index}]{func_name}")
+internal external fun {fn_prefix}_write(handle: kotlin.Int, ptr: kotlin.Int{read_write_extra_param}): kotlin.Int
+
+internal fun {fn_prefix}_lift(ptr: kotlin.Int): {kt_payload_ty} {{
+{lift_body}
+}}
+
+internal fun {fn_prefix}_lower(allocator: {heap_alloc_fqn}, value: {kt_payload_ty}, ptr: kotlin.Int) {{
+{lower_body}
+}}
+
+internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
+    payloadSize = {payload_size},
+    payloadAlign = {payload_align},
+    newHandle = {{ {fn_prefix}_new() }},
+    {start_rw_lambdas}
+    cancelRead = {{ h -> {fn_prefix}_cancel_read(h) }},
+    cancelWrite = {{ h -> {fn_prefix}_cancel_write(h) }},
+    dropReadable = {{ h -> {fn_prefix}_drop_readable(h) }},
+    dropWritable = {{ h -> {fn_prefix}_drop_writable(h) }},
+    lift = {{ p -> {fn_prefix}_lift(p) }},
+    lower = {{ alloc, v, p -> {fn_prefix}_lower(alloc, v, p) }},
+)
+"#
+            );
+
+            self.r#gen
+                .future_stream_vtables
+                .insert(ty_id, vtable_name.clone());
+
+            if self
+                .r#gen
+                .generated_factory_keys
+                .insert((is_future, kt_payload_ty.clone()))
+            {
+                let suffix = sanitize_kotlin_type_for_ident(
+                    &kt_payload_ty,
+                    &self.r#gen.opts.kotlin_package_name,
+                );
+                let base_name = if is_future {
+                    format!("createFuture{suffix}")
+                } else {
+                    format!("createStream{suffix}")
+                };
+                let factory_fn_name = self.r#gen.factory_names.tmp(&base_name);
+                let (writer_cls, reader_cls, create_helper) = if is_future {
+                    (
+                        self.r#gen.opts.support_package_fqn("FutureWriter"),
+                        self.r#gen.opts.support_package_fqn("FutureReader"),
+                        self.r#gen.opts.support_package_fqn("createFuture"),
+                    )
+                } else {
+                    (
+                        self.r#gen.opts.support_package_fqn("StreamWriter"),
+                        self.r#gen.opts.support_package_fqn("StreamReader"),
+                        self.r#gen.opts.support_package_fqn("createStream"),
+                    )
+                };
+                self.r#gen.opts.maybe_push_declaration_visibility_src(
+                    &mut self.r#gen.future_stream_factories_src,
+                );
+                uwriteln!(
+                    self.r#gen.future_stream_factories_src,
+                    "fun {factory_fn_name}(): kotlin.Pair<{writer_cls}<{kt_payload_ty}>, {reader_cls}<{kt_payload_ty}>> = {create_helper}({vtable_name})"
+                );
+            }
+        }
     }
 
     fn push_import_adapter_impl(
@@ -1685,10 +2862,15 @@ impl InterfaceGenerator<'_> {
         func: &&Function,
         annotate_method_as_override: bool,
         private_src_imported_fn_name: &String,
+        is_async: bool,
     ) {
         // TODO reconsider whether we want kdoc here
-        self.src
-            .push_str(&self.kotlin_signature(func, true, annotate_method_as_override));
+        self.src.push_str(&self.kotlin_signature(
+            func,
+            true,
+            annotate_method_as_override,
+            is_async,
+        ));
 
         if let FunctionKind::Constructor(_) = func.kind {
             // IIFE in primary construct call
@@ -1699,38 +2881,155 @@ impl InterfaceGenerator<'_> {
             );
         }
         self.src.push_str(" {\n");
-        self.src.push_str("// <editor-fold defaultstate=\"collapsed\" desc=\"Generated Canonical ABI Adapter Code\">\n");
-
-        self.src
-            .push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
-        // because the line doesn't perfectly end with a {, need to manually increase the indent
-        self.src.indent(1);
-
-        let mut f = FunctionBindgen::new(self, &private_src_imported_fn_name, func.kind.clone());
-        for (idx, param) in func.params.iter().enumerate() {
-            let param = if idx == 0 && matches!(func.kind, FunctionKind::Method(_)) {
-                "this".to_string()
-            } else {
-                to_kotlin_identifier(&*param.name)
-            };
-            f.locals.insert(&param).unwrap();
-            f.params.push(param.clone());
-        }
-
-        abi::call(
-            f.r#gen.resolve,
-            AbiVariant::GuestImport,
-            LiftLower::LowerArgsLiftResults,
-            func,
-            &mut f,
-            func.kind.is_async(), // TODO async not supported yet
+        self.src.push_str(
+            "// <editor-fold defaultstate=\"collapsed\" desc=\"Generated Canonical ABI Adapter Code\">\n",
         );
 
-        let FunctionBindgen { src, .. } = f;
+        if !is_async {
+            self.src
+                .push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
+            // because the line doesn't perfectly end with a {, need to manually increase the indent
+            self.src.indent(1);
 
-        self.src.push_str(&String::from(src));
-        // no need to manually deindent, because the line ends with a }
-        self.src.push_str("}\n");
+            let mut f =
+                FunctionBindgen::new(self, &private_src_imported_fn_name, func.kind.clone());
+            let _ = f.locals.insert("allocator");
+            for (idx, param) in func.params.iter().enumerate() {
+                let param = if idx == 0
+                    && matches!(
+                        func.kind,
+                        FunctionKind::Method(_)
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::MethodGetter(_)
+                            | FunctionKind::MethodSetter(_)
+                    ) {
+                    "this".to_string()
+                } else {
+                    to_kotlin_identifier(&*param.name)
+                };
+                f.locals.insert(&param).unwrap();
+                f.params.push(param.clone());
+            }
+
+            abi::call(
+                f.r#gen.resolve,
+                AbiVariant::GuestImport,
+                LiftLower::LowerArgsLiftResults,
+                func,
+                &mut f,
+                false,
+            );
+
+            let FunctionBindgen { src, .. } = f;
+
+            self.src.push_str(&String::from(src));
+            // no need to manually deindent, because the line ends with a }
+            self.src.push_str("}\n");
+        } else {
+            let sig = self
+                .resolve
+                .wasm_signature(AbiVariant::GuestImportAsync, func);
+            let heap_alloc_fqn = self.r#gen.opts.support_package_fqn("HeapMemoryAllocator");
+            let async_support_fqn = self.r#gen.opts.support_package_fqn("AsyncSupport");
+
+            let mut f =
+                FunctionBindgen::new(self, &private_src_imported_fn_name, func.kind.clone());
+            let _ = f.locals.insert("allocator");
+            let mut param_exprs = Vec::with_capacity(func.params.len());
+            for (idx, param) in func.params.iter().enumerate() {
+                let expr = if idx == 0
+                    && matches!(
+                        func.kind,
+                        FunctionKind::Method(_)
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::MethodGetter(_)
+                            | FunctionKind::MethodSetter(_)
+                    ) {
+                    "this".to_string()
+                } else {
+                    to_kotlin_identifier(&*param.name)
+                };
+                f.locals.insert(&expr).unwrap();
+                f.params.push(expr.clone());
+                param_exprs.push(expr);
+            }
+
+            uwriteln!(f.src, "val allocator = {heap_alloc_fqn}()");
+            uwriteln!(f.src, "try {{");
+
+            let mut call_args = Vec::new();
+            if sig.indirect_params {
+                let params_info = f
+                    .r#gen
+                    .r#gen
+                    .sizes
+                    .record(func.params.iter().map(|p| &p.ty));
+                let params_size = params_info.size.format("4");
+                let params_ptr = f.locals.tmp("paramsPtr");
+                uwriteln!(
+                    f.src,
+                    "val {params_ptr} = allocator.allocate({params_size}).address.toInt()"
+                );
+                let offsets = f
+                    .r#gen
+                    .r#gen
+                    .sizes
+                    .field_offsets(func.params.iter().map(|p| &p.ty));
+                for ((offset, ty), param_expr) in offsets.into_iter().zip(param_exprs.iter()) {
+                    let off_str = offset.format("4");
+                    let param_addr = f.locals.tmp("paramAddr");
+                    uwriteln!(f.src, "val {param_addr} = {params_ptr} + {off_str}");
+                    abi::lower_to_memory(
+                        f.r#gen.resolve,
+                        &mut f,
+                        param_addr,
+                        param_expr.clone(),
+                        ty,
+                    );
+                }
+                call_args.push(params_ptr);
+            } else {
+                for (param, param_expr) in func.params.iter().zip(param_exprs.iter()) {
+                    let flat_vals =
+                        abi::lower_flat(f.r#gen.resolve, &mut f, param_expr.clone(), &param.ty);
+                    call_args.extend(flat_vals);
+                }
+            }
+
+            let ret_ptr_opt = if let Some(res_ty) = &func.result {
+                let res_size = f.r#gen.r#gen.sizes.size(res_ty).format("4");
+                let ret_ptr = f.locals.tmp("retPtr");
+                uwriteln!(
+                    f.src,
+                    "val {ret_ptr} = allocator.allocate({res_size}).address.toInt()"
+                );
+                call_args.push(ret_ptr.clone());
+                Some((ret_ptr, *res_ty))
+            } else {
+                None
+            };
+
+            let status_var = f.locals.tmp("status");
+            uwriteln!(
+                f.src,
+                "val {status_var}: kotlin.Int = {private_src_imported_fn_name}({})",
+                call_args.join(", ")
+            );
+            uwriteln!(f.src, "{async_support_fqn}.awaitSubtask({status_var})");
+
+            if let Some((ret_ptr, res_ty)) = ret_ptr_opt {
+                let lifted = abi::lift_from_memory(f.r#gen.resolve, &mut f, ret_ptr, &res_ty);
+                uwriteln!(f.src, "return {lifted}");
+            }
+
+            uwriteln!(f.src, "}} finally {{");
+            uwriteln!(f.src, "allocator.freeAll()");
+            uwriteln!(f.src, "}}");
+
+            let FunctionBindgen { src, .. } = f;
+            self.src.push_str(&String::from(src));
+        }
+
         self.src.push_str("// </editor-fold>\n");
         self.src.push_str("}\n");
         if let FunctionKind::Constructor(_) = func.kind {
@@ -1740,15 +3039,25 @@ impl InterfaceGenerator<'_> {
     }
 
     /// returns the exact name of the generated private __wasm_import_... function
-    fn push_import_private_src_impl(&mut self, func: &Function) -> String {
-        let sig = self.resolve.wasm_signature(AbiVariant::GuestImport, func);
+    fn push_import_private_src_impl(&mut self, func: &Function, is_async: bool) -> String {
+        let variant = if is_async {
+            AbiVariant::GuestImportAsync
+        } else {
+            AbiVariant::GuestImport
+        };
+        let sig = self.resolve.wasm_signature(variant, func);
         self.private_top_level_src.push_str("\n");
 
+        let wasm_import_name = if is_async {
+            format!("[async-lower]{}", func.name)
+        } else {
+            func.name.clone()
+        };
         uwriteln!(
             self.private_top_level_src,
             "@kotlin.wasm.WasmImport(\"{}\", \"{}\")",
             self.referenced_interface.name_info.fq_wit_name,
-            func.name
+            wasm_import_name
         );
         let name = self.kotlin_fun_name(func);
         // TODO the .tmp call introduces non-determinism when it actually solves naming conflicts, maybe try to change that
@@ -1776,13 +3085,27 @@ impl InterfaceGenerator<'_> {
         import_name
     }
 
-    fn push_export_stubs_and_private_src_impl(&mut self, func: &Function) {
-        let wasm_sig = self.resolve.wasm_signature(AbiVariant::GuestExport, func);
+    fn push_export_stubs_and_private_src_impl(&mut self, func: &Function, is_async: bool) {
+        if is_async {
+            self.r#gen.has_async_export = true;
+            self.r#gen.needs_async_runtime = true;
+        }
+        let variant = if is_async {
+            AbiVariant::GuestExportAsync
+        } else {
+            AbiVariant::GuestExport
+        };
+        let wasm_sig = self.resolve.wasm_signature(variant, func);
 
-        let fq_wit_name = self.referenced_interface.name_info.fq_wit_name.as_str();
-        let export_name = Self::mangle_wit_symbol_export_name(func, fq_wit_name);
+        let fq_wit_name = self.referenced_interface.name_info.fq_wit_name.clone();
+        let base_export_name = Self::mangle_wit_symbol_export_name(func, fq_wit_name.as_str());
+        let export_name = if is_async {
+            format!("[async-lift]{base_export_name}")
+        } else {
+            base_export_name.into_owned()
+        };
         {
-            let kotlin_sig = self.kotlin_signature(func, false, false);
+            let kotlin_sig = self.kotlin_signature(func, false, false, is_async);
             if !matches!(func.kind, FunctionKind::Constructor(_)) {
                 // Constructor in exported abstract resource class is not needed
                 uwriteln!(self.export_stubs_src, "override {kotlin_sig} {{ TODO() }}");
@@ -1792,63 +3115,96 @@ impl InterfaceGenerator<'_> {
             }
         }
 
+        let export_fun_name = self.kotlin_export_fun_name(func);
+        let async_support_fqn = self.r#gen.opts.support_package_fqn("AsyncSupport");
+        let needs_async_runtime = self.r#gen.needs_async_runtime;
+        let freeing_strategy = self.r#gen.opts.cabi_realloc_freeing_strategy.clone();
+
+        let mut export_fn_src = Source::default();
         uwriteln!(
-            self.private_top_level_src,
+            export_fn_src,
             "\n@kotlin.wasm.WasmExport(\"{export_name}\")"
         );
-        let export_fun_name = self.kotlin_export_fun_name(func);
+        export_fn_src.push_str("fun ");
+        export_fn_src.push_str(&export_fun_name);
+        export_fn_src.push_str("(");
 
         let mut f = FunctionBindgen::new(self, &export_fun_name, func.kind.clone());
-        let s: &mut Source = &mut f.r#gen.private_top_level_src;
-        s.push_str("fun ");
-        s.push_str(&export_fun_name);
-        s.push_str("(");
+        let _ = f.locals.insert("allocator");
         for (i, param) in wasm_sig.params.iter().enumerate() {
             if i > 0 {
-                s.push_str(", ");
+                export_fn_src.push_str(", ");
             }
             let name = format!("p{i}");
-
-            uwrite!(s, "{name}: ");
-            s.push_str(wasm_type(*param));
+            let _ = f.locals.insert(&name);
+            uwrite!(export_fn_src, "{name}: ");
+            export_fn_src.push_str(wasm_type(*param));
             f.params.push(name);
         }
-        s.push_str("): ");
+        export_fn_src.push_str("): ");
         match wasm_sig.results.len() {
-            0 => s.push_str("kotlin.Unit"),
-            1 => s.push_str(wasm_type(wasm_sig.results[0])),
+            0 => export_fn_src.push_str("kotlin.Unit"),
+            1 => export_fn_src.push_str(wasm_type(wasm_sig.results[0])),
             _ => unimplemented!("multi-value return not supported"),
         }
-        s.push_str(" {\n");
-        if let CabiReallocFreeingStrategy::FreeAll = f.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
-            s.push_str("@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory()\n");
+        export_fn_src.push_str(" {\n");
+
+        if !is_async {
+            if let CabiReallocFreeingStrategy::FreeAll = freeing_strategy {
+                if needs_async_runtime {
+                    uwriteln!(
+                        export_fn_src,
+                        "if (!{async_support_fqn}.hasActiveTasks()) {{"
+                    );
+                    export_fn_src.push_str("@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory()\n");
+                    uwriteln!(export_fn_src, "}}");
+                } else {
+                    export_fn_src.push_str("@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory()\n");
+                }
+            }
+            export_fn_src.push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
+            export_fn_src.indent(1);
+        } else {
+            export_fn_src.push_str(&format!(
+                "return {async_support_fqn}.startTask {{ allocator ->\n"
+            ));
+            export_fn_src.indent(1);
         }
-        s.push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
-        // because the line doesn't perfectly end with a {, need to manually increase the indent
-        s.indent(1);
 
         // Perform all lifting/lowering and append it to our src.
         abi::call(
             f.r#gen.resolve,
-            AbiVariant::GuestExport,
+            variant,
             LiftLower::LiftArgsLowerResults,
             func,
             &mut f,
-            func.kind.is_async(), // TODO async not supported yet
+            is_async,
         );
         let FunctionBindgen { src, .. } = f;
-        self.private_top_level_src.push_str(&src);
-        self.private_top_level_src.push_str("}\n}\n");
+        export_fn_src.push_str(&src);
+        export_fn_src.push_str("}\n}\n");
+        self.private_top_level_src.push_str(&export_fn_src);
 
-        // also check for post return function
-        // NOTE: right now, we don't need a post return function,
-        //       instead, we simply "free" the memory already at the end of the function, and
-        //       because the freed memory is not overwritten until it's accessed again, there's "no problem";
-        //       but obviously this is suboptimal.
-        //       For this reason, the function is commented out at runtime at the moment.
-        if abi::guest_export_needs_post_return(self.resolve, func) {
-            // the parameters of the post return function are the results of the normal function
-            // just give them p0 to p{n-1} names
+        if is_async {
+            let callback_fun_name = self.r#gen.names.tmp(&format!(
+                "__wasm_export_callback_{}",
+                self.kotlin_fun_name(func)
+            ));
+            uwriteln!(
+                self.private_top_level_src,
+                r#"
+@kotlin.wasm.WasmExport("[callback]{export_name}")
+fun {callback_fun_name}(event0: kotlin.Int, event1: kotlin.Int, event2: kotlin.Int): kotlin.Int =
+    {async_support_fqn}.callback(event0, event1, event2)
+"#
+            );
+        } else if abi::guest_export_needs_post_return(self.resolve, func) {
+            // also check for post return function
+            // NOTE: right now, we don't need a post return function,
+            //       instead, we simply "free" the memory already at the end of the function, and
+            //       because the freed memory is not overwritten until it's accessed again, there's "no problem";
+            //       but obviously this is suboptimal.
+            //       For this reason, the function is commented out at runtime at the moment.
             let param_names: Vec<_> = (0..wasm_sig.results.len())
                 .map(|i| format!("p{i}"))
                 .collect();
@@ -1908,6 +3264,7 @@ impl InterfaceGenerator<'_> {
         func: &Function,
         emit_kdoc: bool,
         emit_override_keyword: bool,
+        is_async: bool,
     ) -> String {
         let mut result = String::new();
 
@@ -1924,6 +3281,9 @@ impl InterfaceGenerator<'_> {
             if let FunctionKind::Constructor(_) = func.kind {
                 result.push_str("constructor");
             } else {
+                if is_async {
+                    result.push_str("suspend ");
+                }
                 result.push_str("fun ");
                 result.push_str(&name);
             }
@@ -1931,7 +3291,13 @@ impl InterfaceGenerator<'_> {
 
         result.push_str("(");
         for (i, param) in func.params.iter().enumerate() {
-            if let FunctionKind::Method(_) = func.kind {
+            if matches!(
+                func.kind,
+                FunctionKind::Method(_)
+                    | FunctionKind::AsyncMethod(_)
+                    | FunctionKind::MethodGetter(_)
+                    | FunctionKind::MethodSetter(_)
+            ) {
                 if i == 0 {
                     continue;
                 }
@@ -2626,15 +3992,20 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             Instruction::StringLift { .. } => {
                 let ptr = &operands[0];
                 let len = &operands[1];
-                if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
+                if let CabiReallocFreeingStrategy::FreeIndividually =
+                    self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy
+                {
                     results.push(format!(
                         // also free the memory allocated by the host for the string
                         // `val _ =` discards the result, because Kotlin 2.5 reports an unused return value
                         "{}({ptr}, {len}).also{{\nval _ = componentModelRealloc({ptr}, {len}, 0)\n}}",
                         self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")
                     ));
-                }else{
-                    results.push(format!("{}({ptr}, {len})", self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")));
+                } else {
+                    results.push(format!(
+                        "{}({ptr}, {len})",
+                        self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")
+                    ));
                 }
             }
 
@@ -2693,9 +4064,11 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 );
 
                 // also free the memory allocated by the host for the list
-                if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
+                if let CabiReallocFreeingStrategy::FreeIndividually =
+                    self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy
+                {
                     results.push(format!("{list}.also{{\nval _ = componentModelRealloc({address}, {length} * {size_wasm32}, 0)\n}}"));
-                }else{
+                } else {
                     results.push(list);
                 }
             }
@@ -2724,18 +4097,26 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     self.src.push_str(op);
                 }
                 self.src.push_str(")\n");
-                if let CabiReallocFreeingStrategy::FreeAll = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
-                    self.src.push_str(
-                        "@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory();\n",
-                    );
+                if let CabiReallocFreeingStrategy::FreeAll =
+                    self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy
+                {
+                    if self.r#gen.r#gen.needs_async_runtime {
+                        let async_support_fqn =
+                            self.r#gen.r#gen.opts.support_package_fqn("AsyncSupport");
+                        uwriteln!(self.src, "if (!{async_support_fqn}.hasActiveTasks()) {{");
+                        self.src.push_str(
+                            "@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory();\n",
+                        );
+                        uwriteln!(self.src, "}}");
+                    } else {
+                        self.src.push_str(
+                            "@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory();\n",
+                        );
+                    }
                 }
             }
 
-            Instruction::CallInterface { func, async_ } => {
-                // TODO async
-                if *async_ {
-                    unimplemented!("async unimplemented");
-                }
+            Instruction::CallInterface { func, .. } => {
                 let (assignment, destructure) = match func.result {
                     None => (String::new(), String::new()),
                     Some(ty) => {
@@ -2744,29 +4125,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         let assignment = format!("val {result}: {ty_str} = ");
                         results.push(result);
                         (assignment, String::new())
-                    } /*
-                      count => {
-                          self.r#gen.r#gen.tuple_counts.insert(count);
-                          let result = self.locals.tmp("result");
-                          let assignment = format!("val {result} = ");
-
-                          let destructure = func
-                              .results
-                              .iter_types()
-                              .enumerate()
-                              .map(|(index, ty)| {
-                                  let ty = self.r#gen.type_name(ty);
-                                  let my_result = self.locals.tmp("result");
-                                  let assignment = format!("val {my_result}: {ty} = {result}.f{index}");
-                                  results.push(my_result);
-                                  assignment
-                              })
-                              .collect::<Vec<_>>()
-                              .join("\n");
-
-                          (assignment, destructure)
-                      }
-                       */
+                    }
                 };
 
                 let called_interface_kotlin_name = format!(
@@ -2777,16 +4136,25 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
                 uwrite!(self.src, "{assignment}");
                 match func.kind {
-                    FunctionKind::Freestanding => {
+                    FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter => {
                         let args = operands.join(", ");
                         uwriteln!(self.src, "{called_interface_kotlin_name}.{name}({args})");
                     }
-                    FunctionKind::Method(_) => {
+                    FunctionKind::Method(_)
+                    | FunctionKind::AsyncMethod(_)
+                    | FunctionKind::MethodGetter(_)
+                    | FunctionKind::MethodSetter(_) => {
                         let receiver_arg = operands[0].clone();
                         let regular_args = operands[1..].to_vec().join(", ");
                         uwriteln!(self.src, "{receiver_arg}.{name}({regular_args})");
                     }
-                    FunctionKind::Static(resource_type) => {
+                    FunctionKind::Static(resource_type)
+                    | FunctionKind::AsyncStatic(resource_type)
+                    | FunctionKind::StaticGetter(resource_type)
+                    | FunctionKind::StaticSetter(resource_type) => {
                         let args = operands.join(", ");
                         let resource_class_name = self.r#gen.type_id_name(&resource_type);
                         uwriteln!(self.src, "{resource_class_name}.{name}({args})");
@@ -2796,15 +4164,6 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         let args = operands.join(", ");
                         uwriteln!(self.src, "{resource_class_name}({args})");
                     }
-                    FunctionKind::AsyncFreestanding
-                    | FunctionKind::AsyncMethod(_)
-                    | FunctionKind::AsyncStatic(_) => unimplemented!("async"),
-                    FunctionKind::Getter
-                    | FunctionKind::Setter
-                    | FunctionKind::MethodGetter(_)
-                    | FunctionKind::MethodSetter(_)
-                    | FunctionKind::StaticGetter(_)
-                    | FunctionKind::StaticSetter(_) => unimplemented!("accessors"),
                 }
                 uwriteln!(self.src, "{destructure}");
             }
@@ -2886,20 +4245,77 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             | Instruction::FixedLengthListLiftFromMemory { .. } => {
                 unimplemented!("FixedLengthList")
             }
-            Instruction::FutureLower { .. }
-            | Instruction::FutureLift { .. }
-            | Instruction::AsyncTaskReturn { .. } => unimplemented!("async"),
+            Instruction::FutureLower { .. } => {
+                let op = &operands[0];
+                results.push(format!("({op}).takeHandle()"));
+            }
+            Instruction::FutureLift { ty, .. } => {
+                let op = &operands[0];
+                let reader_fqn = self.r#gen.r#gen.opts.support_package_fqn("FutureReader");
+                let vtable_name = self.r#gen.r#gen.future_stream_vtables[ty].clone();
+                results.push(format!("{reader_fqn}({op}, {vtable_name})"));
+            }
+            Instruction::StreamLower { .. } => {
+                let op = &operands[0];
+                results.push(format!("({op}).takeHandle()"));
+            }
+            Instruction::StreamLift { ty, .. } => {
+                let op = &operands[0];
+                let reader_fqn = self.r#gen.r#gen.opts.support_package_fqn("StreamReader");
+                let vtable_name = self.r#gen.r#gen.future_stream_vtables[ty].clone();
+                results.push(format!("{reader_fqn}({op}, {vtable_name})"));
+            }
+            Instruction::AsyncTaskReturn { name, params } => {
+                let fq_wit_name = self
+                    .r#gen
+                    .referenced_interface
+                    .name_info
+                    .fq_wit_name
+                    .clone();
+                let import_module = format!("[export]{fq_wit_name}");
+                let task_return_fn = self.r#gen.r#gen.names.tmp("__cm_task_return");
+                let mut param_decls = Vec::with_capacity(params.len());
+                for (i, p) in params.iter().enumerate() {
+                    param_decls.push(format!("p{i}: {}", wasm_type(*p)));
+                }
+                uwriteln!(
+                    self.r#gen.private_top_level_src,
+                    "\n@kotlin.wasm.WasmImport(\"{import_module}\", \"{name}\")\ninternal external fun {task_return_fn}({}): kotlin.Unit",
+                    param_decls.join(", ")
+                );
+                let async_support_fqn = self.r#gen.r#gen.opts.support_package_fqn("AsyncSupport");
+                uwriteln!(self.src, "{async_support_fqn}.markTaskReturned()");
+                uwriteln!(self.src, "{task_return_fn}({})", operands.join(", "));
+            }
             Instruction::MapLift { .. }
             | Instruction::MapLower { .. }
             | Instruction::IterMapKey { .. }
             | Instruction::IterMapValue { .. }
             | Instruction::GuestDeallocateMap { .. } => unimplemented!("Map"),
-            Instruction::StreamLower { .. }
-            | Instruction::StreamLift { .. }
-            | Instruction::ErrorContextLower
-            | Instruction::ErrorContextLift
-            | Instruction::Malloc { .. }
-            | Instruction::DropHandle { .. } => unimplemented!(),
+            Instruction::ErrorContextLower => {
+                let op = &operands[0];
+                results.push(format!("({op}).handle"));
+            }
+            Instruction::ErrorContextLift => {
+                let op = &operands[0];
+                let err_ctx_fqn = self.r#gen.r#gen.opts.support_package_fqn("ErrorContext");
+                results.push(format!("{err_ctx_fqn}({op})"));
+            }
+            Instruction::Malloc { size, align, .. } => {
+                let size_wasm32 = size.format("4");
+                let align_wasm32 = align.align_wasm32();
+                let ptr = self.locals.tmp("ptr");
+                let malloc_fqn = self.r#gen.r#gen.opts.support_package_fqn("MALLOC");
+                uwriteln!(
+                    self.src,
+                    "val {ptr} = {malloc_fqn}({size_wasm32}, {align_wasm32})"
+                );
+                results.push(ptr);
+            }
+            Instruction::DropHandle { .. } => {
+                let op = &operands[0];
+                uwriteln!(self.src, "({op}).close()");
+            }
             Instruction::Flush { amt } => {
                 // TODO not sure this is right, this is from the "other" rebase: https://github.com/Kotlin/wit-bindgen/pull/1/changes/a175db3d9c54c715fa6ccb713b5bdfa901cca21e#diff-099a6665acb2a63446a1f595cc2d6be28c15da4e0c37bfea976ebd52648aeccfR1861-R1863
                 results.extend(operands.iter().take(*amt).cloned());
@@ -3053,4 +4469,34 @@ fn unify_interface_id_by_package(resolve: &Resolve, original_id: InterfaceId) ->
     let original_iface_name = original_iface_name.as_ref().unwrap();
 
     resolve.packages[package].interfaces[original_iface_name]
+}
+
+fn sanitize_kotlin_type_for_ident(kt_ty: &str, kotlin_package: &str) -> String {
+    let runtime_prefix = format!("{kotlin_package}.{}.", Opts::SUPPORT_KT_SUBPACKAGE);
+    let pkg_prefix = format!("{kotlin_package}.");
+    let cleaned = kt_ty
+        .replace("kotlin.collections.", "")
+        .replace("kotlin.", "")
+        .replace(&runtime_prefix, "")
+        .replace(&pkg_prefix, "")
+        .replace('?', "Nullable");
+    let mut out = String::new();
+    let mut upper_next = true;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if upper_next {
+                out.push(ch.to_ascii_uppercase());
+                upper_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            upper_next = true;
+        }
+    }
+    if out.is_empty() {
+        "Unit".to_string()
+    } else {
+        out
+    }
 }
