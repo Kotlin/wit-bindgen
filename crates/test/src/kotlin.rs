@@ -190,7 +190,8 @@ impl LanguageMethods for Kotlin {
 
     fn codegen_test_variants(&self) -> &[(&str, &[&str])] {
         &[
-            ("visibility-internal", &["--declaration-visibility=internal"])
+            ("visibility-internal", &["--declaration-visibility=internal"]),
+            ("async", &["--async=all"]),
         ]
     }
 
@@ -202,26 +203,13 @@ impl LanguageMethods for Kotlin {
         &self,
         _runner: &Runner,
         name: &str,
-        config: &crate::config::WitConfig,
+        _config: &crate::config::WitConfig,
         _args: &[String],
     ) -> bool {
-        if config.error_context {
-            return true;
-        }
-
-        // generally, internal visbility shouldn't change anything about which tests we ignore
-        let name = name.trim_end_matches("-visibility-internal");
-
-        if config.async_
-            // Except these actually do work:
-            && !matches!(name,
-                "async-trait-function.wit" |
-                "async-resource-func.wit" |
-                "issue-1433.wit"
-            )
-        {
-            return true;
-        }
+        // Test variants shouldn't change anything about which tests we ignore
+        let name = name
+            .trim_end_matches("-visibility-internal")
+            .trim_end_matches("-async");
 
         // TODO: these should also be fixed, but depend on unimplemented features, which is less critical
         if matches!(
@@ -242,10 +230,11 @@ impl LanguageMethods for Kotlin {
                 | "resources-with-lists.wit"
                 | "resource-fallible-constructor.wit"
                 | "import-and-export-resource.wit"
+                | "resources-with-futures.wit" // hits import-and-export-resource limitation
+                | "resources-with-streams.wit" // hits import-and-export-resource limitation
                 | "issue1515-special-in-comment.wit"
                 | "issue929.wit"
                 | "named-fixed-length-list.wit"
-                | "issue-1433.wit"
         ) {
             return true;
         }
