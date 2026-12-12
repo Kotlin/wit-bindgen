@@ -359,11 +359,19 @@ impl WorldGenerator for Kotlin {
         for (_, item) in w.imports.iter().chain(w.exports.iter()) {
             match item {
                 WorldItem::Function(f) => {
-                    scan_func(f, &mut self.needs_async_runtime, &mut self.needs_error_context);
+                    scan_func(
+                        f,
+                        &mut self.needs_async_runtime,
+                        &mut self.needs_error_context,
+                    );
                 }
                 WorldItem::Interface { id, .. } => {
                     for (_, f) in &resolve.interfaces[*id].functions {
-                        scan_func(f, &mut self.needs_async_runtime, &mut self.needs_error_context);
+                        scan_func(
+                            f,
+                            &mut self.needs_async_runtime,
+                            &mut self.needs_error_context,
+                        );
                     }
                 }
                 WorldItem::Type { .. } => {}
@@ -432,7 +440,10 @@ impl WorldGenerator for Kotlin {
             // only add in place funcs if they're freestanding, otherwise they are part of a resource
             if matches!(
                 func.kind,
-                FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
             ) {
                 self.generation_plan.in_place_funcs.push((
                     name.to_string(),
@@ -455,7 +466,10 @@ impl WorldGenerator for Kotlin {
             // see import_funcs for explanation
             if matches!(
                 func.kind,
-                FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
             ) {
                 self.generation_plan.in_place_funcs.push((
                     name.to_string(),
@@ -534,19 +548,25 @@ impl WorldGenerator for Kotlin {
         };
 
         let file_prelude = |package: &str| {
-            format!("
+            format!(
+                "
                 {file_opt_ins}
                 package {package}
                 {custom_kotlin_imports_declaration}
                 import {support_kt_package}.*
                 import kotlin.wasm.unsafe.componentModelRealloc
-            ")
+            "
+            )
         };
 
         let mut kt_str = Source::default();
         wit_bindgen_core::generated_preamble(&mut kt_str, version);
 
-        uwriteln!(kt_str, "{}", file_prelude(self.opts.kotlin_package_name.as_str()));
+        uwriteln!(
+            kt_str,
+            "{}",
+            file_prelude(self.opts.kotlin_package_name.as_str())
+        );
 
         // move generation plan out, so that we don't borrow from self twice
         let mut generation_plan = mem::take(&mut self.generation_plan);
@@ -753,7 +773,11 @@ impl WorldGenerator for Kotlin {
         let mut private_kt_str = Source::default();
         wit_bindgen_core::generated_preamble(&mut private_kt_str, version);
 
-        uwriteln!(private_kt_str, "{}", file_prelude(self.opts.kotlin_package_name.as_str()));
+        uwriteln!(
+            private_kt_str,
+            "{}",
+            file_prelude(self.opts.kotlin_package_name.as_str())
+        );
         private_kt_str.push_str(&self.private_src);
         files.push(
             &format!("Internal{}.kt", world.name.to_upper_camel_case()),
@@ -879,7 +903,11 @@ impl WorldGenerator for Kotlin {
             };
 
             wit_bindgen_core::generated_preamble(&mut support_kt_str, version);
-            uwriteln!(support_kt_str, "{}", file_prelude(support_kt_package.as_str()));
+            uwriteln!(
+                support_kt_str,
+                "{}",
+                file_prelude(support_kt_package.as_str())
+            );
             uwriteln!(support_kt_str,
                 "
                 import kotlin.coroutines.*
@@ -1775,7 +1803,10 @@ impl Kotlin {
             // TODO non-freestanding
             if matches!(
                 func.kind,
-                FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
             ) {
                 if outside_kind.is_imported() {
                     let is_async = r#gen.is_func_async(func, true);
@@ -1810,7 +1841,10 @@ impl Kotlin {
             // TODO non-freestanding
             if matches!(
                 func.kind,
-                FunctionKind::Freestanding | FunctionKind::AsyncFreestanding
+                FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter
             ) {
                 let is_async = r#gen.is_func_async(func, outside_kind.is_imported());
                 let kotlin_sig = r#gen.kotlin_signature(func, true, false, is_async);
@@ -2077,6 +2111,8 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             match f.kind {
                 FunctionKind::Method(id)
                 | FunctionKind::AsyncMethod(id)
+                | FunctionKind::MethodGetter(id)
+                | FunctionKind::MethodSetter(id)
                 | FunctionKind::Constructor(id)
                     if id == type_id =>
                 {
@@ -2105,10 +2141,19 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
                             continue;
                         }
                         uwrite!(self.src, "abstract ");
-                        uwriteln!(self.src, "{}", self.kotlin_signature(f, false, false, is_async));
+                        uwriteln!(
+                            self.src,
+                            "{}",
+                            self.kotlin_signature(f, false, false, is_async)
+                        );
                     }
                 }
-                FunctionKind::Static(id) | FunctionKind::AsyncStatic(id) if id == type_id => {
+                FunctionKind::Static(id)
+                | FunctionKind::AsyncStatic(id)
+                | FunctionKind::StaticGetter(id)
+                | FunctionKind::StaticSetter(id)
+                    if id == type_id =>
+                {
                     has_static_functions = true;
                 }
                 _ => {}
@@ -2127,7 +2172,12 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             let is_import_resource = self.outside_kind.is_imported();
             let mut static_sigs = Vec::new();
             functions.retain(|f| match f.kind {
-                FunctionKind::Static(id) | FunctionKind::AsyncStatic(id) if id == type_id => {
+                FunctionKind::Static(id)
+                | FunctionKind::AsyncStatic(id)
+                | FunctionKind::StaticGetter(id)
+                | FunctionKind::StaticSetter(id)
+                    if id == type_id =>
+                {
                     true
                 }
                 _ => false,
@@ -2559,7 +2609,11 @@ impl InterfaceGenerator<'_> {
                 dst.push_str(">");
             }
             TypeDefKind::Future(payload) => {
-                uwrite!(dst, "{}<", self.r#gen.opts.support_package_fqn("FutureReader"));
+                uwrite!(
+                    dst,
+                    "{}<",
+                    self.r#gen.opts.support_package_fqn("FutureReader")
+                );
                 match payload {
                     Some(ty) => self.push_type_name(ty, dst),
                     None => dst.push_str("kotlin.Unit"),
@@ -2567,7 +2621,11 @@ impl InterfaceGenerator<'_> {
                 dst.push_str(">");
             }
             TypeDefKind::Stream(payload) => {
-                uwrite!(dst, "{}<", self.r#gen.opts.support_package_fqn("StreamReader"));
+                uwrite!(
+                    dst,
+                    "{}<",
+                    self.r#gen.opts.support_package_fqn("StreamReader")
+                );
                 match payload {
                     Some(ty) => self.push_type_name(ty, dst),
                     None => dst.push_str("kotlin.Unit"),
@@ -2591,7 +2649,15 @@ impl InterfaceGenerator<'_> {
     }
 
     fn kotlin_fun_name(&self, func: &Function) -> String {
-        to_kotlin_identifier(func.item_name())
+        match func.kind.accessor() {
+            Some(AccessorKind::Getter) => {
+                to_kotlin_identifier(&format!("get-{}", func.item_name()))
+            }
+            Some(AccessorKind::Setter) => {
+                to_kotlin_identifier(&format!("set-{}", func.item_name()))
+            }
+            None => to_kotlin_identifier(func.item_name()),
+        }
     }
 
     fn is_func_async(&mut self, func: &Function, is_import: bool) -> bool {
@@ -2650,14 +2716,8 @@ impl InterfaceGenerator<'_> {
                 None => ("0".to_string(), "1".to_string()),
             };
 
-            let vtable_name = self
-                .r#gen
-                .names
-                .tmp(&format!("__cm_{kind_str}_vtable"));
-            let fn_prefix = self
-                .r#gen
-                .names
-                .tmp(&format!("__cm_{kind_str}_abi"));
+            let vtable_name = self.r#gen.names.tmp(&format!("__cm_{kind_str}_vtable"));
+            let fn_prefix = self.r#gen.names.tmp(&format!("__cm_{kind_str}_abi"));
 
             let func_name = &func.name;
             let (read_write_extra_param, start_rw_lambdas) = if is_future {
@@ -2786,9 +2846,9 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
                         self.r#gen.opts.support_package_fqn("createStream"),
                     )
                 };
-                self.r#gen
-                    .opts
-                    .maybe_push_declaration_visibility_src(&mut self.r#gen.future_stream_factories_src);
+                self.r#gen.opts.maybe_push_declaration_visibility_src(
+                    &mut self.r#gen.future_stream_factories_src,
+                );
                 uwriteln!(
                     self.r#gen.future_stream_factories_src,
                     "fun {factory_fn_name}(): kotlin.Pair<{writer_cls}<{kt_payload_ty}>, {reader_cls}<{kt_payload_ty}>> = {create_helper}({vtable_name})"
@@ -2838,7 +2898,10 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
                 let param = if idx == 0
                     && matches!(
                         func.kind,
-                        FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)
+                        FunctionKind::Method(_)
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::MethodGetter(_)
+                            | FunctionKind::MethodSetter(_)
                     ) {
                     "this".to_string()
                 } else {
@@ -2877,7 +2940,10 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
                 let expr = if idx == 0
                     && matches!(
                         func.kind,
-                        FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)
+                        FunctionKind::Method(_)
+                            | FunctionKind::AsyncMethod(_)
+                            | FunctionKind::MethodGetter(_)
+                            | FunctionKind::MethodSetter(_)
                     ) {
                     "this".to_string()
                 } else {
@@ -3055,7 +3121,10 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
         let freeing_strategy = self.r#gen.opts.cabi_realloc_freeing_strategy.clone();
 
         let mut export_fn_src = Source::default();
-        uwriteln!(export_fn_src, "\n@kotlin.wasm.WasmExport(\"{export_name}\")");
+        uwriteln!(
+            export_fn_src,
+            "\n@kotlin.wasm.WasmExport(\"{export_name}\")"
+        );
         export_fn_src.push_str("fun ");
         export_fn_src.push_str(&export_fun_name);
         export_fn_src.push_str("(");
@@ -3083,15 +3152,17 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
         if !is_async {
             if let CabiReallocFreeingStrategy::FreeAll = freeing_strategy {
                 if needs_async_runtime {
-                    uwriteln!(export_fn_src, "if (!{async_support_fqn}.hasActiveTasks()) {{");
+                    uwriteln!(
+                        export_fn_src,
+                        "if (!{async_support_fqn}.hasActiveTasks()) {{"
+                    );
                     export_fn_src.push_str("@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory()\n");
                     uwriteln!(export_fn_src, "}}");
                 } else {
                     export_fn_src.push_str("@Suppress(\"DEPRECATION\")\nkotlin.wasm.unsafe.freeAllComponentModelReallocAllocatedMemory()\n");
                 }
             }
-            export_fn_src
-                .push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
+            export_fn_src.push_str("kotlin.wasm.unsafe.withScopedMemoryAllocator { allocator ->\n");
             export_fn_src.indent(1);
         } else {
             export_fn_src.push_str(&format!(
@@ -3115,10 +3186,10 @@ internal val {vtable_name}: {vtable_class}<{kt_payload_ty}> = {vtable_class}(
         self.private_top_level_src.push_str(&export_fn_src);
 
         if is_async {
-            let callback_fun_name = self
-                .r#gen
-                .names
-                .tmp(&format!("__wasm_export_callback_{}", self.kotlin_fun_name(func)));
+            let callback_fun_name = self.r#gen.names.tmp(&format!(
+                "__wasm_export_callback_{}",
+                self.kotlin_fun_name(func)
+            ));
             uwriteln!(
                 self.private_top_level_src,
                 r#"
@@ -3222,7 +3293,10 @@ fun {callback_fun_name}(event0: kotlin.Int, event1: kotlin.Int, event2: kotlin.I
         for (i, param) in func.params.iter().enumerate() {
             if matches!(
                 func.kind,
-                FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)
+                FunctionKind::Method(_)
+                    | FunctionKind::AsyncMethod(_)
+                    | FunctionKind::MethodGetter(_)
+                    | FunctionKind::MethodSetter(_)
             ) {
                 if i == 0 {
                     continue;
@@ -3918,15 +3992,20 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             Instruction::StringLift { .. } => {
                 let ptr = &operands[0];
                 let len = &operands[1];
-                if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
+                if let CabiReallocFreeingStrategy::FreeIndividually =
+                    self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy
+                {
                     results.push(format!(
                         // also free the memory allocated by the host for the string
                         // `val _ =` discards the result, because Kotlin 2.5 reports an unused return value
                         "{}({ptr}, {len}).also{{\nval _ = componentModelRealloc({ptr}, {len}, 0)\n}}",
                         self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")
                     ));
-                }else{
-                    results.push(format!("{}({ptr}, {len})", self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")));
+                } else {
+                    results.push(format!(
+                        "{}({ptr}, {len})",
+                        self.r#gen.r#gen.opts.support_package_fqn("STRING_FROM_MEM")
+                    ));
                 }
             }
 
@@ -3985,9 +4064,11 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 );
 
                 // also free the memory allocated by the host for the list
-                if let CabiReallocFreeingStrategy::FreeIndividually = self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy {
+                if let CabiReallocFreeingStrategy::FreeIndividually =
+                    self.r#gen.r#gen.opts.cabi_realloc_freeing_strategy
+                {
                     results.push(format!("{list}.also{{\nval _ = componentModelRealloc({address}, {length} * {size_wasm32}, 0)\n}}"));
-                }else{
+                } else {
                     results.push(list);
                 }
             }
@@ -4055,17 +4136,25 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
                 uwrite!(self.src, "{assignment}");
                 match func.kind {
-                    FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => {
+                    FunctionKind::Freestanding
+                    | FunctionKind::AsyncFreestanding
+                    | FunctionKind::Getter
+                    | FunctionKind::Setter => {
                         let args = operands.join(", ");
                         uwriteln!(self.src, "{called_interface_kotlin_name}.{name}({args})");
                     }
-                    FunctionKind::Method(_) | FunctionKind::AsyncMethod(_) => {
+                    FunctionKind::Method(_)
+                    | FunctionKind::AsyncMethod(_)
+                    | FunctionKind::MethodGetter(_)
+                    | FunctionKind::MethodSetter(_) => {
                         let receiver_arg = operands[0].clone();
                         let regular_args = operands[1..].to_vec().join(", ");
                         uwriteln!(self.src, "{receiver_arg}.{name}({regular_args})");
                     }
                     FunctionKind::Static(resource_type)
-                    | FunctionKind::AsyncStatic(resource_type) => {
+                    | FunctionKind::AsyncStatic(resource_type)
+                    | FunctionKind::StaticGetter(resource_type)
+                    | FunctionKind::StaticSetter(resource_type) => {
                         let args = operands.join(", ");
                         let resource_class_name = self.r#gen.type_id_name(&resource_type);
                         uwriteln!(self.src, "{resource_class_name}.{name}({args})");
@@ -4075,12 +4164,6 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         let args = operands.join(", ");
                         uwriteln!(self.src, "{resource_class_name}({args})");
                     }
-                    FunctionKind::Getter
-                    | FunctionKind::Setter
-                    | FunctionKind::MethodGetter(_)
-                    | FunctionKind::MethodSetter(_)
-                    | FunctionKind::StaticGetter(_)
-                    | FunctionKind::StaticSetter(_) => unimplemented!("accessors"),
                 }
                 uwriteln!(self.src, "{destructure}");
             }
@@ -4200,11 +4283,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     "\n@kotlin.wasm.WasmImport(\"{import_module}\", \"{name}\")\ninternal external fun {task_return_fn}({}): kotlin.Unit",
                     param_decls.join(", ")
                 );
-                let async_support_fqn = self
-                    .r#gen
-                    .r#gen
-                    .opts
-                    .support_package_fqn("AsyncSupport");
+                let async_support_fqn = self.r#gen.r#gen.opts.support_package_fqn("AsyncSupport");
                 uwriteln!(self.src, "{async_support_fqn}.markTaskReturned()");
                 uwriteln!(self.src, "{task_return_fn}({})", operands.join(", "));
             }

@@ -1,5 +1,5 @@
 use crate::{Compile, LanguageMethods, Runner, Verify};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
@@ -194,11 +194,11 @@ impl LanguageMethods for Kotlin {
     }
 
     fn codegen_test_variants(&self) -> &[(&str, &[&str])] {
-        &[
-            ("visibility-internal", &["--declaration-visibility=internal"]),
-        ]
+        &[(
+            "visibility-internal",
+            &["--declaration-visibility=internal"],
+        )]
     }
-
 
     fn should_fail_verify(
         &self,
@@ -208,8 +208,7 @@ impl LanguageMethods for Kotlin {
         _args: &[String],
     ) -> bool {
         // Test variants shouldn't change anything about which tests we ignore
-        let name = name
-            .trim_end_matches("-visibility-internal");
+        let name = name.trim_end_matches("-visibility-internal");
 
         // TODO: these should also be fixed, but depend on unimplemented features, which is less critical
         if matches!(
@@ -291,10 +290,7 @@ impl LanguageMethods for Kotlin {
 
         let unique_test_str = format!("{}_{}", filename, args.join("_"));
 
-        kotlinc_wasm.compile(
-            &*unique_test_str,
-            &*files,
-        )
+        kotlinc_wasm.compile(&*unique_test_str, &*files)
     }
 
     fn compile(&self, runner: &Runner, compile: &Compile<'_>) -> Result<()> {
@@ -312,7 +308,12 @@ impl LanguageMethods for Kotlin {
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "kt"))
             .collect::<Vec<_>>();
-        files.push(compile.bindings_dir.join("runtime").join("ComponentSupport.kt"));
+        files.push(
+            compile
+                .bindings_dir
+                .join("runtime")
+                .join("ComponentSupport.kt"),
+        );
 
         let unique = compile
             .artifacts_dir
