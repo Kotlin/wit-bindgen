@@ -1566,7 +1566,8 @@ impl WorldGenerator for Kotlin {
                 private val vtable: StreamVTable<T>,
             ) : AutoCloseable {{
                 suspend fun write(values: List<T>): Int {{
-                    check(handle != 0) {{ \"StreamWriter is closed\" }}
+                    // a reader drop closes this end, so later writes report the drop
+                    if (handle == 0) return -1
                     val alloc = HeapMemoryAllocator()
                     val totalBytes = vtable.payloadSize * values.size
                     val buf = if (totalBytes > 0) alloc.allocate(totalBytes).address.toInt() else 0
